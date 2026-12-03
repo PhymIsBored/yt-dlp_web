@@ -6,6 +6,8 @@ import logging
 import os
 import signal
 import tempfile
+import time
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -16,7 +18,55 @@ from app.ytdlp_manager import YtdlpManager
 logger = logging.getLogger(__name__)
 
 PROBE_TIMEOUT_SECONDS = 35
+PROBE_CACHE_TTL_SECONDS = 600
+PROBE_CACHE_MAX_ITEMS = 100
 STANDARD_HEIGHTS = (2160, 1440, 1080, 720, 480, 360, 240, 144)
+
+
+class ProbeInfoCache:
+    """Short-lived per-session cache of resolved single-video yt-dlp info dicts for --load-info-json."""
+
+    def __init__(self, ttl_seconds: int = PROBE_CACHE_TTL_SECONDS, max_items: int = PROBE_CACHE_MAX_ITEMS) -> None:
+        self._ttl = ttl_seconds
+        self._max_items = max_items
+        self._entries: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
+
+    def put(self, session_id: str, url: str, info: dict) -> None:
+        # Never cache livestreams or flat-playlist stubs lacking direct stream URLs
+        if info.get("is_live") or info.get("live_status") == "is_live":
+            return
+        if info.get("_type") == "playlist":
+            return
+        if not info.get("formats") and not info.get("url"):
+            return
+
+        now = time.monotonic()
+        keys = {(session_id, url.strip())}
+        canonical = info.get("webpage_url")
+        if isinstance(canonical, str) and canonical.strip():
+            keys.add((session_id, canonical.strip()))
+
+        for key in keys:
+            self._entries[key] = (now + self._ttl, info)
+            self._entries.move_to_end(key)
+
+        while len(self._entries) > self._max_items:
+            self._entries.popitem(last=False)
+
+    def get(self, session_id: str, url: str) -> dict | None:
+        key = (session_id, url.strip())
+        item = self._entries.get(key)
+        if not item:
+            return None
+        expires_at, info = item
+        if time.monotonic() > expires_at:
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        return info
+
+    def evict(self, session_id: str, url: str) -> None:
+        self._entries.pop((session_id, url.strip()), None)
 
 
 def _looks_like_video_in_playlist(url: str) -> bool:
@@ -242,6 +292,7 @@ async def probe_url(
     session_id: str,
     url: str,
     force_single: bool = False,
+    probe_cache: ProbeInfoCache | None = None,
 ) -> dict:
     url = url.strip()
     if not is_valid_http_url(url):
@@ -262,6 +313,8 @@ async def probe_url(
             single_res, playlist_res = await asyncio.gather(single_task, playlist_task, return_exceptions=True)
 
             single_data = _normalize_single_video(single_res, url) if isinstance(single_res, dict) else None
+            if isinstance(single_res, dict) and probe_cache is not None:
+                probe_cache.put(session_id, url, single_res)
             playlist_entries: list[dict] = []
             playlist_title: str | None = None
             if isinstance(playlist_res, dict) and playlist_res.get("_type") == "playlist":
@@ -323,6 +376,8 @@ async def probe_url(
                 "cookies_applied": cookie_path is not None,
             }
 
+        if probe_cache is not None:
+            probe_cache.put(session_id, url, info)
         single_data = _normalize_single_video(info, url)
         return {
             "type": "video",

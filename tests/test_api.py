@@ -61,17 +61,24 @@ def test_session_isolation_and_safe_download_deletion(test_config):
         assert (job_dir / job.filename).is_file()
         assert job.status == "ready"
 
-        # Full GET downloads exact bytes, deletes server file, and marks status='downloaded'
+        # Full GET downloads exact bytes, marks status='downloaded', and RETAINS file until dismiss/reload
         full_res = client_a.get(f"/api/downloads/{job.id}/file")
         assert full_res.status_code == 200
         assert full_res.content == payload
-        assert not job_dir.exists()
+        assert (job_dir / job.filename).is_file()
         assert job.status == "downloaded"
 
-        # Page reload cleanup removes downloaded item
+        # User can re-download the same file before dismissing or reloading!
+        again_res = client_a.get(f"/api/downloads/{job.id}/file")
+        assert again_res.status_code == 200
+        assert again_res.content == payload
+        assert job.status == "downloaded"
+
+        # Page reload cleanup removes downloaded item AND deletes its directory from disk
         clean_res = client_a.post("/api/session/cleanup-ephemeral")
         assert clean_res.status_code == 200
         assert clean_res.json()["removed"] == 1
+        assert not job_dir.exists()
         assert client_a.get("/api/queue").json()["jobs"] == []
 
 
@@ -157,11 +164,20 @@ def test_playlist_zip_download_and_deletion(test_config):
             assert zf.read("Track 1.opus") == b"audio-data-1"
             assert zf.read("Track 2.opus") == b"audio-data-2"
 
-        # Both files deleted from disk and marked downloaded
-        assert not qm.job_dir("pl-item-1").exists()
-        assert not qm.job_dir("pl-item-2").exists()
+        # Both items marked downloaded AND retained until dismiss/reload so ZIP can be re-downloaded
         assert qm._jobs["pl-item-1"].status == "downloaded"
         assert qm._jobs["pl-item-2"].status == "downloaded"
+        assert qm.job_dir("pl-item-1").exists()
+        assert qm.job_dir("pl-item-2").exists()
+
+        zip_again = client.get(f"/api/playlists/{gid}/zip")
+        assert zip_again.status_code == 200
+
+        # Dismissing playlist deletes all files from disk
+        del_res = client.delete(f"/api/playlists/{gid}")
+        assert del_res.status_code == 200
+        assert not qm.job_dir("pl-item-1").exists()
+        assert not qm.job_dir("pl-item-2").exists()
 
 
 def test_cleanup_worker_expires_stale_and_orphans(test_config):
@@ -361,3 +377,122 @@ def test_downloads_dir_independent_from_data_dir(tmp_path: Path, monkeypatch):
     assert cfg.downloads_dir == nas_dl_p.resolve()
     assert cfg.downloads_dir.is_dir()
     assert not (cfg.data_dir / "downloads").exists()
+
+
+def test_retranscode_preserves_original_and_local_clip(test_config):
+    import json
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        return
+
+    app = create_app(test_config)
+    with TestClient(app) as client:
+        client.get("/api/queue")
+        sid = client.cookies.get("ytdlp_session")
+        qm = app.state.queue_manager
+
+        job = DownloadJob(
+            id="job-full-src",
+            session_id=sid,
+            url="https://example.com/demo",
+            site_key="example.com",
+            mode="video",
+            status="downloaded",
+            title="Demo Full Video",
+            filename="Demo Full Video.mp4",
+            original_filename="Demo Full Video.mp4",
+            duration=5.0,
+        )
+        qm._jobs[job.id] = job
+        d = qm.job_dir(job.id)
+        d.mkdir(parents=True)
+        src_path = d / job.filename
+
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=5:size=1280x720:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+                "-c:v", "mpeg4", "-g", "24", "-q:v", "3",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart",
+                str(src_path),
+            ],
+            check=True,
+        )
+        orig_bytes = src_path.read_bytes()
+        job.final_size = len(orig_bytes)
+        job.original_size = len(orig_bytes)
+
+        # 1. Re-transcode an already 'downloaded' video -> keeps original intact!
+        xc = client.post(f"/api/downloads/{job.id}/transcode", json={"preset": "compact"})
+        assert xc.status_code == 200
+        for _ in range(100):
+            cur = next(j for j in client.get("/api/queue").json()["jobs"] if j["id"] == job.id)
+            if cur["status"] == "ready":
+                break
+            time.sleep(0.15)
+        assert cur["status"] == "ready"
+        assert cur["transcoded_preset"] == "compact"
+        assert cur["has_original"] is True
+        assert src_path.is_file()  # original still preserved on disk!
+
+        # Can download BOTH the transcoded file and the untouched original
+        orig_dl = client.get(f"/api/downloads/{job.id}/file", params={"variant": "original"})
+        assert orig_dl.status_code == 200
+        assert orig_dl.content == orig_bytes
+
+        # 2a. Fast stream-copy clip (exact_cut=False)
+        fast_clip = client.post(
+            f"/api/downloads/{job.id}/clip",
+            json={"clip_start": "00:01", "clip_end": "00:04", "exact_cut": False},
+        )
+        assert fast_clip.status_code == 201, fast_clip.text
+        fast_id = fast_clip.json()["id"]
+        for _ in range(100):
+            fcj = next(j for j in client.get("/api/queue").json()["jobs"] if j["id"] == fast_id)
+            if fcj["status"] in {"ready", "failed"}:
+                break
+            time.sleep(0.1)
+        assert fcj["status"] == "ready", fcj
+        assert (qm.job_dir(fast_id) / fcj["filename"]).is_file()
+
+        # 2b. Exact-frame clip (exact_cut=True) from preserved original
+        bad_clip = client.post(f"/api/downloads/{job.id}/clip", json={"clip_start": "00:04", "clip_end": "00:02"})
+        assert bad_clip.status_code == 400
+
+        clip_res = client.post(
+            f"/api/downloads/{job.id}/clip",
+            json={"clip_start": "00:01", "clip_end": "00:03", "exact_cut": True, "source_variant": "original"},
+        )
+        assert clip_res.status_code == 201, clip_res.text
+        clip_id = clip_res.json()["id"]
+
+        for _ in range(100):
+            cj = next(j for j in client.get("/api/queue").json()["jobs"] if j["id"] == clip_id)
+            if cj["status"] in {"ready", "failed"}:
+                break
+            time.sleep(0.15)
+        assert cj["status"] == "ready", cj
+        clip_file = qm.job_dir(clip_id) / cj["filename"]
+        assert clip_file.is_file()
+        probe = json.loads(
+            subprocess.check_output(
+                ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(clip_file)],
+                text=True,
+            )
+        )
+        dur = float(probe["format"]["duration"])
+        assert 1.5 <= dur <= 2.6, f"Unexpected clip duration: {dur}"
+        assert any(s["codec_name"] == "hevc" for s in probe["streams"])
+        assert any(s["codec_name"] == "opus" for s in probe["streams"])
+
+        # 3. Dismissing original job deletes BOTH original and transcoded files cleanly
+        del_res = client.delete(f"/api/downloads/{job.id}")
+        assert del_res.status_code == 200
+        assert not d.exists()
+        # Clip remains independent & downloadable!
+        assert clip_file.is_file()
+        assert client.get(f"/api/downloads/{clip_id}/file").status_code == 200

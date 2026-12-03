@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 MediaMode = Literal["video", "audio"]
-VideoContainer = Literal["mp4", "webm", "best"]
+VideoContainer = Literal["best", "mp4", "mkv", "webm"]
 AudioFormat = Literal["mp3", "m4a", "opus"]
 TranscodePreset = Literal["none", "balanced", "compact"]
 JobStatus = Literal[
@@ -33,7 +33,7 @@ class CreateDownloadRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=4096)
     mode: MediaMode = "video"
     resolution: str = "best"  # "best" or numeric height like "1080", "720"
-    video_container: VideoContainer = "mp4"
+    video_container: VideoContainer = "best"
     audio_format: AudioFormat = "opus"
     transcode_preset: TranscodePreset = "none"
     # Optional clip / partial download
@@ -58,6 +58,13 @@ class TranscodeRequest(BaseModel):
     preset: Literal["balanced", "compact"]
 
 
+class ClipJobRequest(BaseModel):
+    clip_start: str | None = None
+    clip_end: str | None = None
+    exact_cut: bool = False
+    source_variant: Literal["current", "original"] = "current"
+
+
 class UpdateSettingsRequest(BaseModel):
     ytdlp_channel: Literal["stable", "nightly"]
 
@@ -74,7 +81,7 @@ class DownloadJob:
     site_key: str
     mode: MediaMode = "video"
     resolution: str = "best"
-    video_container: VideoContainer = "mp4"
+    video_container: VideoContainer = "best"
     audio_format: AudioFormat = "opus"
     transcode_preset: TranscodePreset = "none"
     clip_start: float | None = None
@@ -99,11 +106,13 @@ class DownloadJob:
     elapsed_recording: float | None = None
 
     filename: str | None = None
+    original_filename: str | None = None
     final_size: int | None = None
     original_size: int | None = None
     transcoded_preset: str | None = None
     transcode_speed: str | None = None
     transcode_requested_post: bool = False
+    pre_transcode_status: JobStatus = "ready"
 
     resumable: bool = False
     error: str | None = None
@@ -129,6 +138,11 @@ class DownloadJob:
         return label
 
     def to_dict(self) -> dict:
+        has_original = bool(
+            self.original_filename
+            and self.filename
+            and self.original_filename != self.filename
+        )
         return {
             "id": self.id,
             "url": self.url,
@@ -159,6 +173,8 @@ class DownloadJob:
             "eta": self.eta,
             "elapsed_recording": self.elapsed_recording,
             "filename": self.filename,
+            "original_filename": self.original_filename,
+            "has_original": has_original,
             "final_size": self.final_size,
             "original_size": self.original_size,
             "transcode_speed": self.transcode_speed,

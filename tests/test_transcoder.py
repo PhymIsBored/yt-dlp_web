@@ -89,7 +89,7 @@ async def test_real_hevc_opus_transcode_end_to_end(tmp_path: Path):
     out_path = await run_hevc_transcode(src, preset="compact", threads=2, on_progress=_on_prog)
     assert out_path.is_file()
     assert out_path.name == "sample_video [HEVC-Compact].mp4"
-    assert not src.exists()  # original replaced to reclaim disk
+    assert src.is_file()  # original preserved until dismissed/reloaded for re-download or re-transcode
 
     # Verify codecs with ffprobe
     probe = await asyncio.create_subprocess_exec(

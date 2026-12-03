@@ -8,13 +8,13 @@ A lightweight, self-hosted Docker web frontend for `yt-dlp` built with FastAPI, 
 - **Per-Browser Queue Isolation**: Multi-user LAN ready—each browser maintains its own isolated download queue via an `HttpOnly` session cookie while sharing server-wide `yt-dlp` update settings.
 - **Fair Global & Per-Site Concurrency**: Configurable global limit (`MAX_CONCURRENT_DOWNLOADS`) and per-domain limit (`MAX_CONCURRENT_PER_SITE`) so queuing many links from one website never blocks downloads from other websites.
 - **Playlists**: Automatically detects playlists (`watch?v=...&list=...` lets you pick **Single video** vs **Full playlist**), groups items under a collapsible playlist card, and supports zero-overhead streaming **Download ZIP** across ready files.
-- **Partial Video Clips**: Download specific start/end time ranges with fast keyframe cuts or optional frame-exact re-encoding (`--force-keyframes-at-cuts`).
+- **Partial Video Clips (Before or After Download)**: Download specific start/end time ranges directly from a URL, or clip any already-downloaded video/audio right from the queue card using instant stream copy or frame-exact re-encoding.
 - **Livestream Recording**: Supports **From now** or **From start (DVR)**, optional max duration caps, crash-safe MPEG-TS capture, and a **Stop & Save** button that cleanly finalizes everything recorded so far.
-- **Server-Side HEVC + Opus Transcoding**: Shrink large videos directly on the server before downloading—either up-front or on any `Ready` video card—with two pure-CPU modern presets:
+- **Server-Side HEVC + Opus Transcoding**: Shrink large videos directly on the server before or after downloading—with two pure-CPU modern presets (always encoding from the preserved original to prevent generational quality loss):
   - **HEVC Balanced**: `libx265` CRF 24, `hvc1`, max 1080p, `libopus` 128k (`.mp4`)
   - **HEVC Compact**: `libx265` CRF 29, `hvc1`, max 720p, `libopus` 64k (`.mp4`)
 - **Resumable Cancellations**: Cancelling preserves `.part` files so clicking **Resume** continues from where it stopped; dismissing or reloading cleans up partial files automatically.
-- **Automatic Cleanup**: Finished files are deleted from the server immediately after a verified full download to your machine, backed by periodic TTL cleanup for stale files.
+- **Smart Retention & Cleanup**: Completed files (including the original when transcoded) remain available for re-downloading, re-transcoding, or clipping until you dismiss the item, reload the page, or the stale TTL (`READY_TTL_SECONDS`) expires.
 - **Automated `yt-dlp` Updates (`stable` / `nightly`)**: Switch channels live in Settings or update on a configurable 5-field cron schedule (`YTDLP_UPDATE_CRON`, default daily at `04:00`) using atomic binary replacement without interrupting running downloads.
 - **Hybrid Cookies**: Bind-mount shared read-only `*.txt` Netscape cookie files into `/cookies`, and/or upload private per-browser cookie files via the UI with built-in export instructions.
 

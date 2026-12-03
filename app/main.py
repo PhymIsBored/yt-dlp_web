@@ -20,13 +20,14 @@ from app.cleanup import CleanupWorker
 from app.config import AppConfig, SettingsStore, is_valid_http_url, load_config
 from app.cookies import UUID_RE, CookieManager
 from app.models import (
+    ClipJobRequest,
     CookieToggleRequest,
     CreateDownloadRequest,
     ProbeRequest,
     TranscodeRequest,
     UpdateSettingsRequest,
 )
-from app.probe import probe_url
+from app.probe import ProbeInfoCache, probe_url
 from app.queue_manager import QueueManager
 from app.streaming import stream_file_response, stream_playlist_zip_response
 from app.ytdlp_manager import YtdlpManager
@@ -106,7 +107,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             await qm.broadcast_settings(data)
 
     ytdlp_manager = YtdlpManager(cfg, settings_store, on_status_change=_on_settings_change)
-    queue_manager = QueueManager(cfg, ytdlp_manager, cookie_manager)
+    probe_cache = ProbeInfoCache()
+    queue_manager = QueueManager(cfg, ytdlp_manager, cookie_manager, probe_cache=probe_cache)
     queue_holder["qm"] = queue_manager
     cleanup_worker = CleanupWorker(cfg, queue_manager, cookie_manager)
 
@@ -224,6 +226,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 session_id=session_id,
                 url=body.url,
                 force_single=body.force_single,
+                probe_cache=probe_cache,
             )
             return result
         except ValueError as exc:
@@ -293,6 +296,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Download not found.")
         return job.to_dict()
 
+    @application.post("/api/downloads/{job_id}/clip")
+    async def clip_download(request: Request, job_id: str, body: ClipJobRequest):
+        try:
+            clip_job = await queue_manager.create_clip_from_job(request.state.session_id, job_id, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not clip_job:
+            raise HTTPException(status_code=404, detail="Download not found.")
+        return JSONResponse(clip_job.to_dict(), status_code=201)
+
     @application.delete("/api/downloads/{job_id}")
     async def dismiss_download(request: Request, job_id: str):
         try:
@@ -304,14 +317,22 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         return {"deleted": True, "id": job_id}
 
     @application.api_route("/api/downloads/{job_id}/file", methods=["GET", "HEAD"])
-    async def download_file(request: Request, job_id: str):
+    async def download_file(
+        request: Request,
+        job_id: str,
+        variant: str = Query(default="current", pattern="^(current|original)$"),
+    ):
         job = queue_manager.get_job(request.state.session_id, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Download not found or expired.")
-        if job.status != "ready" or not job.filename:
+        if job.status not in {"ready", "downloaded"}:
             raise HTTPException(status_code=409, detail="Download is not ready.")
 
-        filepath = queue_manager.job_dir(job.id) / job.filename
+        target_name = job.original_filename if (variant == "original" and job.original_filename) else job.filename
+        if not target_name:
+            raise HTTPException(status_code=409, detail="Download file is not available.")
+
+        filepath = queue_manager.job_dir(job.id) / target_name
         if not filepath.is_file():
             raise HTTPException(status_code=410, detail="File has already been removed or expired.")
 
@@ -321,12 +342,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         async def _on_finish(completed_full: bool) -> None:
             job.active_transfers = max(0, job.active_transfers - 1)
             if completed_full and job.active_transfers == 0:
-                await queue_manager.mark_downloaded_and_delete(job)
+                await queue_manager.mark_downloaded(job)
 
         return await stream_file_response(
             request=request,
             filepath=filepath,
-            download_name=job.filename,
+            download_name=target_name,
             on_start=_on_start,
             on_finish=_on_finish,
         )
@@ -340,7 +361,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not group:
             raise HTTPException(status_code=404, detail="Playlist not found.")
 
-        ready_jobs = queue_manager.get_playlist_ready_jobs(session_id, group_id)
+        ready_jobs = queue_manager.get_playlist_downloadable_jobs(session_id, group_id)
         files: list[tuple[Path, str]] = []
         included_jobs = []
         for job in ready_jobs:
@@ -364,7 +385,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             for j in included_jobs:
                 j.active_transfers = max(0, j.active_transfers - 1)
                 if completed and j.active_transfers == 0:
-                    await queue_manager.mark_downloaded_and_delete(j)
+                    await queue_manager.mark_downloaded(j)
 
         return await stream_playlist_zip_response(
             zip_filename=zip_name,

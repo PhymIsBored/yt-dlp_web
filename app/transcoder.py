@@ -218,10 +218,11 @@ async def run_hevc_transcode(
     input_path: Path,
     preset: PresetName,
     threads: int = 0,
+    keep_source: bool = True,
     on_progress: Callable[[float | None, str | None, float | None], Awaitable[None]] | None = None,
     on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
 ) -> Path:
-    """Transcode input_path into an HEVC + Opus MP4 temp file, then atomically replace original on success."""
+    """Transcode input_path into an HEVC + Opus MP4 file, preserving the original by default."""
     spec = PRESETS[preset]
     media = await ffprobe_media(input_path)
 
@@ -229,7 +230,7 @@ async def run_hevc_transcode(
     temp_out = directory / f".transcoding-{preset}.mp4"
     temp_out.unlink(missing_ok=True)
 
-    # Strip any prior [HEVC-...] tag if user re-transcodes from Balanced -> Compact
+    # Strip any prior [HEVC-...] tag if user re-transcodes
     stem = input_path.stem
     for p in PRESETS.values():
         tag = f" [{p.suffix}]"
@@ -316,10 +317,216 @@ async def run_hevc_transcode(
             raise RuntimeError("Transcode finished without producing a valid video file.")
 
         os.replace(temp_out, final_path)
-        if final_path != input_path:
+        if not keep_source and final_path != input_path:
             input_path.unlink(missing_ok=True)
         return final_path
 
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        stderr_task.cancel()
+        temp_out.unlink(missing_ok=True)
+        raise
+
+
+
+async def run_local_clip(
+    source_path: Path,
+    dest_dir: Path,
+    clip_start: float | None,
+    clip_end: float | None,
+    exact_cut: bool = False,
+    mode: Literal["video", "audio"] = "video",
+    audio_format: Literal["mp3", "m4a", "opus"] = "opus",
+    threads: int = 0,
+    on_progress: Callable[[float | None, str | None, float | None], Awaitable[None]] | None = None,
+    on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
+) -> tuple[Path, float | None]:
+    """Clip an already-downloaded local media file into dest_dir using ffmpeg."""
+    media = await ffprobe_media(source_path)
+    start_sec = max(0.0, clip_start or 0.0)
+    if media.duration is not None and start_sec >= media.duration:
+        raise ValueError(f"Clip start ({start_sec:.1f}s) exceeds media duration ({media.duration:.1f}s).")
+
+    end_sec = clip_end
+    if end_sec is not None and media.duration is not None:
+        end_sec = min(end_sec, media.duration)
+    if end_sec is not None and end_sec <= start_sec:
+        raise ValueError("Clip end time must be greater than start time.")
+
+    clip_duration: float | None = None
+    if end_sec is not None:
+        clip_duration = end_sec - start_sec
+    elif media.duration is not None:
+        clip_duration = max(0.1, media.duration - start_sec)
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    start_tag = f"{int(start_sec // 60):02d}m{int(start_sec % 60):02d}s"
+    end_tag = f"{int(end_sec // 60):02d}m{int(end_sec % 60):02d}s" if end_sec is not None else "end"
+
+    if exact_cut:
+        ext = f".{audio_format}" if mode == "audio" else ".mp4"
+    else:
+        ext = source_path.suffix.lower() or (f".{audio_format}" if mode == "audio" else ".mp4")
+
+    final_name = f"{source_path.stem} [Clip {start_tag}-{end_tag}]{ext}"
+    final_path = dest_dir / final_name
+    temp_out = dest_dir / f".clipping{ext}"
+    temp_out.unlink(missing_ok=True)
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+    ]
+
+    if exact_cut:
+        # Fast coarse seek before -i, then frame-accurate seek after -i
+        coarse_seek = max(0.0, start_sec - 5.0)
+        fine_seek = start_sec - coarse_seek
+        if coarse_seek > 0:
+            cmd.extend(["-ss", f"{coarse_seek:.3f}"])
+        cmd.extend(["-i", str(source_path)])
+        if fine_seek > 0:
+            cmd.extend(["-ss", f"{fine_seek:.3f}"])
+        if clip_duration is not None and end_sec is not None:
+            cmd.extend(["-t", f"{clip_duration:.3f}"])
+
+        if threads > 0:
+            cmd.extend(["-threads", str(threads)])
+
+        if mode == "audio":
+            codec_args = {
+                "mp3": ["-vn", "-c:a", "libmp3lame", "-q:a", "2"],
+                "m4a": ["-vn", "-c:a", "aac", "-b:a", "192k"],
+                "opus": ["-vn", "-c:a", "libopus", "-b:a", "128k"],
+            }[audio_format]
+            cmd.extend(codec_args)
+        else:
+            x265_params = f"pools={threads}:log-level=error" if threads > 0 else "log-level=error"
+            cmd.extend(["-map", "0:v:0"])
+            if media.has_audio:
+                cmd.extend(["-map", "0:a:0?"])
+            scale_filter = compute_scale_filter(media.width, media.height, 8640)
+            if scale_filter:
+                cmd.extend(["-vf", scale_filter])
+            cmd.extend(
+                [
+                    "-c:v",
+                    "libx265",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "22",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-tag:v",
+                    "hvc1",
+                    "-x265-params",
+                    x265_params,
+                ]
+            )
+            if media.has_audio:
+                cmd.extend(["-c:a", "libopus", "-b:a", "128k", "-ac", "2"])
+            cmd.extend(["-movflags", "+faststart"])
+    else:
+        # Fast stream-copy clip (near-instant, no re-encoding)
+        if start_sec > 0:
+            cmd.extend(["-ss", f"{start_sec:.3f}"])
+        cmd.extend(["-i", str(source_path)])
+        if clip_duration is not None and end_sec is not None:
+            cmd.extend(["-t", f"{clip_duration:.3f}"])
+        if mode == "audio":
+            cmd.extend(["-vn", "-c:a", "copy"])
+        else:
+            cmd.extend(["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero"])
+            if ext == ".mp4":
+                cmd.extend(["-movflags", "+faststart"])
+
+    cmd.append(str(temp_out))
+    logger.info("Clipping %s (%s-%s, exact=%s)", source_path.name, start_tag, end_tag, exact_cut)
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    if on_process_started:
+        on_process_started(proc)
+
+    stderr_chunks: list[bytes] = []
+
+    async def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            chunk = await proc.stderr.read(4096)
+            if not chunk:
+                break
+            if len(stderr_chunks) < 64:
+                stderr_chunks.append(chunk)
+
+    stderr_task = asyncio.create_task(_drain_stderr())
+
+    try:
+        assert proc.stdout is not None
+        out_time_us: int | None = None
+        speed_str: str | None = None
+        last_emit = 0.0
+
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key == "out_time_us":
+                try:
+                    out_time_us = int(val)
+                except ValueError:
+                    pass
+            elif key == "speed":
+                val = val.strip()
+                if val and val != "N/A":
+                    speed_str = val
+            elif key == "progress":
+                now = time.monotonic()
+                if val == "end" or now - last_emit >= 0.3:
+                    last_emit = now
+                    pct: float | None = None
+                    if clip_duration and out_time_us is not None and out_time_us >= 0:
+                        pct = min(99.9 if val != "end" else 100.0, round((out_time_us / 1_000_000.0) * 100.0 / clip_duration, 1))
+                    if on_progress:
+                        await on_progress(pct, speed_str, None)
+
+        rc = await proc.wait()
+        await stderr_task
+        if rc != 0:
+            err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(err_text or f"ffmpeg clip failed with exit code {rc}")
+        if not temp_out.is_file() or temp_out.stat().st_size == 0:
+            raise RuntimeError("Clipping finished without producing a valid media file.")
+
+        os.replace(temp_out, final_path)
+        out_probe = await ffprobe_media(final_path)
+        return final_path, out_probe.duration or clip_duration
     except BaseException:
         if proc.returncode is None:
             try:

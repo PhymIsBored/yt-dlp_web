@@ -62,3 +62,31 @@ def test_normalize_playlist_entries_youtube_ids():
     assert len(entries) == 2
     assert entries[0]["url"] == "https://www.youtube.com/watch?v=vidA"
     assert entries[1]["url"] == "https://www.youtube.com/watch?v=vidB"
+
+
+def test_probe_info_cache_isolation_and_filtering():
+    from app.probe import ProbeInfoCache
+
+    cache = ProbeInfoCache(ttl_seconds=60, max_items=10)
+    info = {
+        "webpage_url": "https://www.youtube.com/watch?v=abc123",
+        "title": "Sample",
+        "formats": [{"format_id": "18", "url": "https://cdn.example/18.mp4"}],
+    }
+    cache.put("sess-a", "https://youtu.be/abc123", info)
+
+    # Accessible by both pasted URL and canonical webpage_url for same session
+    assert cache.get("sess-a", "https://youtu.be/abc123") == info
+    assert cache.get("sess-a", "https://www.youtube.com/watch?v=abc123") == info
+    # Isolated from other sessions
+    assert cache.get("sess-b", "https://youtu.be/abc123") is None
+
+    # Livestreams and playlists are NOT cached
+    cache.put("sess-a", "https://youtube.com/live", {"is_live": True, "formats": [{"url": "x"}]})
+    assert cache.get("sess-a", "https://youtube.com/live") is None
+    cache.put("sess-a", "https://youtube.com/pl", {"_type": "playlist", "entries": []})
+    assert cache.get("sess-a", "https://youtube.com/pl") is None
+
+    # Eviction works
+    cache.evict("sess-a", "https://youtu.be/abc123")
+    assert cache.get("sess-a", "https://youtu.be/abc123") is None

@@ -132,3 +132,28 @@ def test_build_ytdlp_command_variants(test_config, tmp_path: Path):
     audio_cmd = qm.build_ytdlp_command(audio_job, tmp_path, None)
     assert "-x" in audio_cmd
     assert "--audio-format" in audio_cmd and "opus" in audio_cmd
+
+    # 4. Default Auto (Best) omits --merge-output-format; MKV includes it
+    auto_job = DownloadJob(
+        id="j4",
+        session_id=str(uuid.uuid4()),
+        url="https://youtube.com/watch?v=auto",
+        site_key="youtube.com",
+    )
+    assert auto_job.video_container == "best"
+    assert "--merge-output-format" not in qm.build_ytdlp_command(auto_job, tmp_path, None)
+
+    mkv_job = DownloadJob(
+        id="j5",
+        session_id=str(uuid.uuid4()),
+        url="https://youtube.com/watch?v=mkv1",
+        site_key="youtube.com",
+        video_container="mkv",
+    )
+    mkv_cmd = qm.build_ytdlp_command(mkv_job, tmp_path, None)
+    assert "--merge-output-format" in mkv_cmd and "mkv" in mkv_cmd
+
+    # 5. Cached probe info JSON replaces live URL with --load-info-json
+    cached_cmd = qm.build_ytdlp_command(auto_job, tmp_path, None, info_json_path=tmp_path / "cached.info.json")
+    assert "--load-info-json" in cached_cmd
+    assert auto_job.url not in cached_cmd
