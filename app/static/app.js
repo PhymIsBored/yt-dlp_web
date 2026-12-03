@@ -495,6 +495,10 @@ function updateLiveDurationWarning() {
         warnEl.textContent =
             `Duration (${formatDurationLimit(requestedSeconds)}) exceeds the server limit of ${formatDurationLimit(maxLimit)} (MAX_LIVE_DURATION_SECONDS) — recording will automatically stop and save at ${formatDuration(maxLimit)}.`;
         warnEl.classList.remove("hidden");
+    } else if (!choice && maxLimit) {
+        warnEl.textContent =
+            `Capped by the server limit of ${formatDurationLimit(maxLimit)} (MAX_LIVE_DURATION_SECONDS) — recording will automatically stop and save at ${formatDuration(maxLimit)}.`;
+        warnEl.classList.remove("hidden");
     } else {
         warnEl.textContent = "";
         warnEl.classList.add("hidden");
