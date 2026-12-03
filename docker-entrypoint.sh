@@ -26,7 +26,7 @@ if [ "$(id -u)" = "0" ]; then
     # Non-fatal chown on DOWNLOADS_DIR so NFS/SMB NAS mounts with root_squash still start cleanly
     chown "$PUID:$PGID" "$DOWNLOADS_DIR" 2>/dev/null || true
     exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups \
-        uvicorn app.main:create_app --factory --host 0.0.0.0 --port "$PORT" --proxy-headers
+        uvicorn app.main:create_app --factory --host 0.0.0.0 --port "$PORT" --proxy-headers --timeout-graceful-shutdown 3
 fi
 
-exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port "$PORT" --proxy-headers
+exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port "$PORT" --proxy-headers --timeout-graceful-shutdown 3

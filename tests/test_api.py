@@ -496,3 +496,98 @@ def test_retranscode_preserves_original_and_local_clip(test_config):
         # Clip remains independent & downloadable!
         assert clip_file.is_file()
         assert client.get(f"/api/downloads/{clip_id}/file").status_code == 200
+
+
+def test_sse_shutdown_closes_streams_and_rejects_new(test_config):
+    app = create_app(test_config)
+    with TestClient(app) as client:
+        qm = app.state.queue_manager
+        q = qm.subscribe("sess-1")
+        # Fill the queue completely to verify shutdown sentinel still gets delivered
+        for i in range(256):
+            q.put_nowait({"event": "job_updated", "data": {"i": i}})
+        assert q.full()
+
+        qm.close_sse_streams()
+        assert qm.shutting_down is True
+        drained = []
+        while not q.empty():
+            drained.append(q.get_nowait())
+        assert drained[-1] is None
+
+        # Subsequent SSE connections return 503 Retry-After cleanly
+        res = client.get("/api/events")
+        assert res.status_code == 503
+        assert res.headers.get("retry-after") == "2"
+
+
+def test_uvicorn_sigterm_exits_fast_with_open_sse(tmp_path):
+    import os
+    import signal
+    import socket
+    import subprocess
+    import sys
+    import urllib.request
+    from pathlib import Path
+
+    # Pick an ephemeral free localhost port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    env = os.environ.copy()
+    env["DATA_DIR"] = str(tmp_path / "data")
+    env["DOWNLOADS_DIR"] = str(tmp_path / "downloads")
+    env["COOKIES_DIR"] = str(tmp_path / "cookies")
+    env["YTDLP_SEED_PATH"] = "/nonexistent"
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:create_app",
+            "--factory",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--timeout-graceful-shutdown",
+            "3",
+        ],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    sse_resp = None
+    try:
+        for _ in range(80):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1).read()
+                break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            raise AssertionError("uvicorn did not become healthy in time")
+
+        sse_resp = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5)
+        first_line = sse_resp.readline().decode("utf-8", errors="replace")
+        assert first_line.startswith("event: snapshot"), first_line
+
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=3.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.5, f"Expected fast SIGTERM shutdown, took {elapsed:.2f}s"
+
+        logs = proc.stdout.read() if proc.stdout else ""
+        assert "Application shutdown complete." in logs, logs
+        assert "timeout graceful shutdown exceeded" not in logs, logs
+    finally:
+        if sse_resp:
+            sse_resp.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

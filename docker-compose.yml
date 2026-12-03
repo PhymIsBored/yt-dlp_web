@@ -2,6 +2,7 @@ services:
   yt-dlp-web:
     build: .
     container_name: yt-dlp-web
+    init: true
     ports:
       - "5000:5000"
     volumes:

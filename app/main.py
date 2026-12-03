@@ -4,7 +4,9 @@ import asyncio
 import ipaddress
 import json
 import logging
+import signal
 import socket
+import threading
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
@@ -119,9 +121,36 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         await ytdlp_manager.initialize()
         ytdlp_manager.start_scheduler()
         cleanup_worker.start()
+
+        # Close open SSE streams immediately on SIGTERM/SIGINT so Uvicorn does not stall
+        # waiting for infinite event streams before reaching lifespan shutdown.
+        loop = asyncio.get_running_loop()
+        previous_signal_handlers: dict[int, object] = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev = signal.getsignal(sig)
+                if callable(prev):
+                    def _make_handler(prev_handler):
+                        def _on_exit_signal(signum, frame):
+                            try:
+                                loop.call_soon_threadsafe(queue_manager.close_sse_streams)
+                            except RuntimeError:
+                                pass
+                            prev_handler(signum, frame)
+
+                        return _on_exit_signal
+
+                    signal.signal(sig, _make_handler(prev))
+                    previous_signal_handlers[sig] = prev
         try:
             yield
         finally:
+            for sig, prev in previous_signal_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except Exception:
+                    pass
+            queue_manager.close_sse_streams()
             await cleanup_worker.stop()
             await ytdlp_manager.stop_scheduler()
             await queue_manager.shutdown()
@@ -184,24 +213,33 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @application.get("/api/events")
     async def events(request: Request):
         session_id: str = request.state.session_id
+        if queue_manager.shutting_down:
+            return Response(status_code=503, headers={"Retry-After": "2"})
         sub_queue = queue_manager.subscribe(session_id)
 
         async def _event_stream() -> AsyncIterator[str]:
             try:
+                if queue_manager.shutting_down:
+                    return
                 snapshot = {
                     **queue_manager.get_session_snapshot(session_id),
                     "settings": ytdlp_manager.get_status(),
                 }
                 yield f"event: snapshot\ndata: {json.dumps(snapshot)}\n\n"
 
-                while True:
+                while not queue_manager.shutting_down:
                     if await request.is_disconnected():
                         break
                     try:
                         msg = await asyncio.wait_for(sub_queue.get(), timeout=15.0)
-                        yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'])}\n\n"
                     except asyncio.TimeoutError:
+                        if queue_manager.shutting_down:
+                            break
                         yield ": ping\n\n"
+                        continue
+                    if msg is None:
+                        break
+                    yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'])}\n\n"
             except asyncio.CancelledError:
                 raise
             finally:

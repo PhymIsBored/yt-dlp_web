@@ -247,6 +247,26 @@ class QueueManager:
         self._active_transcodes: dict[str, asyncio.Task] = {}
 
         self._scheduler_lock = asyncio.Lock()
+        self._shutting_down = False
+
+    @property
+    def shutting_down(self) -> bool:
+        return self._shutting_down
+
+    def close_sse_streams(self) -> None:
+        """Mark manager as shutting down and wake all SSE subscribers so streams close immediately."""
+        self._shutting_down = True
+        for subs in list(self._subscribers.values()):
+            for q in list(subs):
+                while True:
+                    try:
+                        q.put_nowait(None)
+                        break
+                    except asyncio.QueueFull:
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
 
     def job_dir(self, job_id: str) -> Path:
         return self._config.downloads_dir / job_id
@@ -484,7 +504,11 @@ class QueueManager:
         return candidates[0]
 
     async def _schedule_downloads(self) -> None:
+        if self._shutting_down:
+            return
         async with self._scheduler_lock:
+            if self._shutting_down:
+                return
             while len(self._active_downloads) < self._config.max_concurrent_downloads:
                 next_job = self._pick_next_queued_job()
                 if next_job is None:
@@ -500,7 +524,11 @@ class QueueManager:
                 self._active_downloads[next_job.id] = task
 
     async def _schedule_transcodes(self) -> None:
+        if self._shutting_down:
+            return
         async with self._scheduler_lock:
+            if self._shutting_down:
+                return
             while (
                 len(self._active_transcodes) < self._config.max_concurrent_transcodes
                 and self._transcode_queue
@@ -1048,7 +1076,8 @@ class QueueManager:
             self._active_downloads.pop(job.id, None)
             self._cancel_requested.discard(job.id)
             self._stop_save_requested.discard(job.id)
-            asyncio.create_task(self._schedule_downloads())
+            if not self._shutting_down:
+                asyncio.create_task(self._schedule_downloads())
 
     async def _on_download_payload_ready(self, job: DownloadJob, payload: Path) -> None:
         size = payload.stat().st_size
@@ -1177,7 +1206,8 @@ class QueueManager:
             self._active_procs.pop(job.id, None)
             self._active_transcodes.pop(job.id, None)
             self._cancel_requested.discard(job.id)
-            asyncio.create_task(self._schedule_transcodes())
+            if not self._shutting_down:
+                asyncio.create_task(self._schedule_transcodes())
 
     # ── Job Controls ──────────────────────────────────────────────────────
 
@@ -1525,8 +1555,26 @@ class QueueManager:
                 await self._push_session(session_id, "playlist_removed", {"id": gid})
 
     async def shutdown(self) -> None:
-        for job_id, proc in list(self._active_procs.items()):
-            await _terminate_process_group(proc, signal.SIGTERM, grace_seconds=2.0)
-        for task in list(self._active_downloads.values()) + list(self._active_transcodes.values()) + list(self._live_timers.values()):
-            if not task.done():
-                task.cancel()
+        self.close_sse_streams()
+        procs = list(self._active_procs.values())
+        if procs:
+            await asyncio.gather(
+                *(_terminate_process_group(proc, signal.SIGTERM, grace_seconds=2.0) for proc in procs),
+                return_exceptions=True,
+            )
+        tasks = [
+            task
+            for task in (
+                list(self._active_downloads.values())
+                + list(self._active_transcodes.values())
+                + list(self._live_timers.values())
+            )
+            if not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
