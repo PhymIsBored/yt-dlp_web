@@ -498,6 +498,43 @@ def test_retranscode_preserves_original_and_local_clip(test_config):
         assert client.get(f"/api/downloads/{clip_id}/file").status_code == 200
 
 
+def test_livestream_duration_clamping_and_clip_ignored(test_config):
+    app = create_app(test_config)
+    with TestClient(app) as client:
+        # /api/settings exposes the configured MAX_LIVE_DURATION_SECONDS limit
+        settings_res = client.get("/api/settings")
+        assert settings_res.status_code == 200
+        assert settings_res.json()["max_live_duration_seconds"] == test_config.max_live_duration_seconds
+
+        # Prevent scheduler from launching yt-dlp subprocess during API enqueue test
+        qm = app.state.queue_manager
+        async def _noop_schedule():
+            return None
+        qm._schedule_downloads = _noop_schedule  # type: ignore[method-assign]
+
+        # Custom duration exceeding both 24h and MAX_LIVE_DURATION_SECONDS is accepted and clamped cleanly,
+        # and clip bounds are ignored on livestream jobs.
+        res = client.post(
+            "/api/downloads",
+            json={
+                "url": "https://example.com/live-channel",
+                "is_live": True,
+                "live_from_start": True,
+                "max_duration_seconds": 100000,
+                "clip_start": "00:10",
+                "clip_end": "01:00",
+                "exact_cut": True,
+            },
+        )
+        assert res.status_code == 201, res.text
+        job = res.json()["jobs"][0]
+        assert job["is_live"] is True
+        assert job["max_duration_seconds"] == test_config.max_live_duration_seconds
+        assert job["clip_start"] is None
+        assert job["clip_end"] is None
+        assert job["exact_cut"] is False
+
+
 def test_sse_shutdown_closes_streams_and_rejects_new(test_config):
     app = create_app(test_config)
     with TestClient(app) as client:

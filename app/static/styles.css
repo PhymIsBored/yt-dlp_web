@@ -475,12 +475,18 @@ html, body {
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    transition: background 0.15s, border-color 0.15s, color 0.15s;
+    transition: background 0.15s, border-color 0.15s, color 0.15s, opacity 0.15s;
 }
 
-.chip-toggle:hover {
+.chip-toggle:hover:not(:disabled) {
     border-color: var(--border-strong);
     color: var(--text);
+}
+
+.chip-toggle:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    color: var(--text-subtle);
 }
 
 .chip-toggle.active {
@@ -525,6 +531,25 @@ html, body {
 
 .field-compact input:focus {
     border-color: var(--accent);
+}
+
+.field-compact input.input-warn {
+    border-color: var(--warn);
+}
+
+.field-compact input.input-warn:focus {
+    border-color: var(--warn);
+    box-shadow: 0 0 0 2px var(--warn-soft);
+}
+
+.drawer-warning {
+    margin-top: 10px;
+    padding: 8px 11px;
+    border-radius: 6px;
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-size: 12.5px;
+    line-height: 1.4;
 }
 
 .checkbox-inline {

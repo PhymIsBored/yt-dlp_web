@@ -43,7 +43,7 @@ class CreateDownloadRequest(BaseModel):
     # Livestream options
     is_live: bool = False
     live_from_start: bool = False
-    max_duration_seconds: int | None = Field(default=None, ge=10, le=86400)
+    max_duration_seconds: int | None = Field(default=None, ge=10)
     # Playlist options
     download_playlist: bool = False
     playlist_title: str | None = None

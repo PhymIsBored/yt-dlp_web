@@ -12,6 +12,7 @@ const DEFAULT_RESOLUTIONS = [
 const state = {
     mode: "video",
     liveStart: "now",
+    liveAutoActivated: false,
     playlistScope: "single",
     probeData: null,
     probeAbort: null,
@@ -36,6 +37,7 @@ const state = {
         last_update_status: "idle",
         last_update_message: null,
         transcode_recommend_mb: 250,
+        max_live_duration_seconds: 14400,
         ready_ttl_seconds: 1800,
         cancelled_ttl_seconds: 3600,
     },
@@ -88,6 +90,21 @@ function formatTtlDuration(seconds) {
     const remMins = mins % 60;
     if (remMins === 0) return hours === 1 ? "1 hour" : `${hours} hours`;
     return `${hours}h ${remMins}m`;
+}
+
+function formatDurationLimit(seconds) {
+    const total = Math.max(0, Math.round(Number(seconds)));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (s === 0) {
+        if (h > 0 && m === 0) return h === 1 ? "1 hour" : `${h} hours`;
+        if (h > 0) return `${h}h ${m}m`;
+        return m === 1 ? "1 minute" : `${m} minutes`;
+    }
+    if (h > 0) return `${h}h ${m}m ${s}s`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
 }
 
 function parseTimestampClient(raw) {
@@ -248,11 +265,18 @@ function parseDurationInputSeconds(text) {
     const clean = (text || "").trim();
     if (!clean) return null;
     if (/^\d+$/.test(clean)) return parseInt(clean, 10) * 60; // plain integer -> minutes
-    const parts = clean.split(":").map((p) => Number(p));
-    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
-    if (parts.length === 2) return parts[0] * 60 + parts[1];
-    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-    return null;
+    const rawParts = clean.split(":");
+    if (rawParts.length !== 2 && rawParts.length !== 3) return null;
+    if (rawParts.some((p) => !/^\d+$/.test(p))) return null;
+    const parts = rawParts.map((p) => parseInt(p, 10));
+    if (parts.length === 2) {
+        const [m, s] = parts;
+        if (s >= 60) return null;
+        return m * 60 + s;
+    }
+    const [h, m, s] = parts;
+    if (m >= 60 || s >= 60) return null;
+    return h * 3600 + m * 60 + s;
 }
 
 function showToast(message) {
@@ -343,6 +367,11 @@ function resetProbeUI() {
     state.probeData = null;
     state.lastProbedUrl = "";
     state.playlistScope = "single";
+    if (state.liveAutoActivated) {
+        state.liveAutoActivated = false;
+        $("live-drawer").classList.add("hidden");
+        $("toggle-live-btn").classList.remove("active");
+    }
     $("probe-loading").classList.add("hidden");
     $("probe-error").classList.add("hidden");
     $("probe-preview").classList.add("hidden");
@@ -351,8 +380,10 @@ function resetProbeUI() {
     $("preview-live-badge").classList.add("hidden");
     $("preview-duration-badge").classList.add("hidden");
     setResolutionOptions(null, null);
+    updateOptionToggles();
     updateSubmitLabel();
     renderPreDownloadClipTimeline();
+    updateLiveDurationWarning();
 }
 
 function updateSubmitLabel() {
@@ -388,6 +419,86 @@ function isLiveSelected() {
         return true;
     }
     return $("toggle-live-btn").classList.contains("active");
+}
+
+function updateOptionToggles() {
+    const clipBtn = $("toggle-clip-btn");
+    const liveBtn = $("toggle-live-btn");
+    const clipDrawer = $("clip-drawer");
+    const liveDrawer = $("live-drawer");
+    if (!clipBtn || !liveBtn) return;
+
+    const playlistActive = isPlaylistActive();
+    const liveSelected = !playlistActive && isLiveSelected();
+
+    if (playlistActive) {
+        clipBtn.disabled = true;
+        clipBtn.classList.remove("active");
+        clipBtn.title = "Clip / Trim is unavailable for full playlists";
+        clipDrawer.classList.add("hidden");
+
+        liveBtn.disabled = true;
+        liveBtn.classList.remove("active");
+        liveBtn.title = "Live options are unavailable for full playlists";
+        liveDrawer.classList.add("hidden");
+    } else if (liveSelected) {
+        clipBtn.disabled = true;
+        clipBtn.classList.remove("active");
+        clipBtn.title = "Clip / Trim is unavailable for livestreams (clip after Stop & Save instead)";
+        clipDrawer.classList.add("hidden");
+
+        liveBtn.disabled = false;
+        liveBtn.title = "Livestream recording options";
+    } else {
+        clipBtn.disabled = false;
+        clipBtn.title = "Download only a time range of the video";
+
+        liveBtn.disabled = false;
+        liveBtn.title = "Livestream recording options";
+    }
+}
+
+function getMaxLiveDurationSeconds() {
+    const val = Number(state.settings?.max_live_duration_seconds);
+    return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function updateLiveDurationWarning() {
+    const warnEl = $("live-duration-warning");
+    const inputEl = $("live-custom-duration");
+    const selectEl = $("live-duration-select");
+    if (!warnEl || !selectEl) return;
+
+    const maxLimit = getMaxLiveDurationSeconds();
+    if (inputEl) {
+        inputEl.title = maxLimit
+            ? `HH:MM:SS, MM:SS, or minutes (server max: ${formatDurationLimit(maxLimit)})`
+            : "HH:MM:SS, MM:SS, or minutes";
+    }
+
+    const choice = selectEl.value;
+    let requestedSeconds = null;
+    let isCustom = false;
+    if (choice === "custom") {
+        isCustom = true;
+        requestedSeconds = parseDurationInputSeconds(inputEl?.value || "");
+    } else if (choice) {
+        const num = Number(choice);
+        if (Number.isFinite(num) && num > 0) requestedSeconds = num;
+    }
+
+    const exceeds = Boolean(maxLimit && requestedSeconds && requestedSeconds > maxLimit);
+    if (inputEl) {
+        inputEl.classList.toggle("input-warn", isCustom && exceeds);
+    }
+    if (exceeds) {
+        warnEl.textContent =
+            `Duration (${formatDurationLimit(requestedSeconds)}) exceeds the server limit of ${formatDurationLimit(maxLimit)} (MAX_LIVE_DURATION_SECONDS) — recording will automatically stop and save at ${formatDuration(maxLimit)}.`;
+        warnEl.classList.remove("hidden");
+    } else {
+        warnEl.textContent = "";
+        warnEl.classList.add("hidden");
+    }
 }
 
 function getSelectedPlaylistEntries() {
@@ -445,6 +556,7 @@ function renderProbePreview() {
         setResolutionOptions(null, null);
 
         // Hide clip & live drawers for full playlists
+        state.liveAutoActivated = false;
         $("clip-drawer").classList.add("hidden");
         $("toggle-clip-btn").classList.remove("active");
         $("live-drawer").classList.add("hidden");
@@ -503,10 +615,16 @@ function renderProbePreview() {
             durBadge.classList.add("hidden");
             $("live-drawer").classList.remove("hidden");
             $("toggle-live-btn").classList.add("active");
+            state.liveAutoActivated = true;
             $("clip-drawer").classList.add("hidden");
             $("toggle-clip-btn").classList.remove("active");
         } else {
             liveBadge.classList.add("hidden");
+            if (state.liveAutoActivated) {
+                state.liveAutoActivated = false;
+                $("live-drawer").classList.add("hidden");
+                $("toggle-live-btn").classList.remove("active");
+            }
             if (s.duration) {
                 durBadge.textContent = formatDuration(s.duration);
                 durBadge.classList.remove("hidden");
@@ -516,8 +634,10 @@ function renderProbePreview() {
         }
     }
 
+    updateOptionToggles();
     updateSubmitLabel();
     renderPreDownloadClipTimeline();
+    updateLiveDurationWarning();
 }
 
 function runProbe(url) {
@@ -574,12 +694,15 @@ function scheduleProbe(immediate = false) {
     clearTimeout(state.probeDebounce);
     const val = $("url-input").value.trim();
     $("clear-url-btn").classList.toggle("hidden", !val);
-    updateSubmitLabel();
 
     if (!val) {
         resetProbeUI();
         return;
     }
+    if (val !== state.lastProbedUrl && (state.probeData || state.probePromise || state.probeAbort)) {
+        resetProbeUI();
+    }
+    updateSubmitLabel();
     if (!isValidUrl(val)) {
         return;
     }
@@ -1423,9 +1546,22 @@ function renderSettings() {
     $("update-ytdlp-now-btn").textContent = s.updating ? "Updating…" : "Check / Update now";
 
     if (s.max_concurrent_downloads) {
+        const liveCap = s.max_live_duration_seconds ? ` · ${formatDurationLimit(s.max_live_duration_seconds)} live cap` : "";
         $("server-limits-summary").textContent =
-            `Limits: ${s.max_concurrent_downloads} concurrent (${s.max_concurrent_per_site}/site) · ${s.max_concurrent_transcodes} HEVC transcode`;
+            `Limits: ${s.max_concurrent_downloads} concurrent (${s.max_concurrent_per_site}/site) · ${s.max_concurrent_transcodes} HEVC transcode${liveCap}`;
     }
+
+    updateLiveDurationWarning();
+}
+
+async function fetchSettings() {
+    try {
+        const res = await fetch("/api/settings", { cache: "no-store" });
+        if (res.ok) {
+            state.settings = await res.json();
+            renderSettings();
+        }
+    } catch {}
 }
 
 // ── Cookies UI ────────────────────────────────────────────────────────────
@@ -1763,7 +1899,15 @@ async function handleSubmit(e) {
         });
         const data = await res.json();
         if (!res.ok) {
-            throw new Error(data.detail || "Failed to start download.");
+            const detail = Array.isArray(data.detail)
+                ? data.detail.map((d) => d.msg || String(d)).join("; ")
+                : data.detail;
+            throw new Error(detail || "Failed to start download.");
+        }
+
+        const maxLiveLimit = getMaxLiveDurationSeconds();
+        if (liveActive && maxDurationSeconds && maxLiveLimit && maxDurationSeconds > maxLiveLimit) {
+            showToast(`Recording started — duration capped at server limit (${formatDurationLimit(maxLiveLimit)})`);
         }
 
         // Immediately clear URL box & reset probe/clip/live inputs for rapid next-link pasting
@@ -1776,6 +1920,14 @@ async function handleSubmit(e) {
         $("toggle-clip-btn").classList.remove("active");
         $("live-drawer").classList.add("hidden");
         $("toggle-live-btn").classList.remove("active");
+        $("live-duration-select").value = "";
+        $("live-custom-duration").value = "";
+        $("live-custom-wrap").classList.add("hidden");
+        state.liveStart = "now";
+        document.querySelectorAll("[data-live-start]").forEach((b) => {
+            b.classList.toggle("active", b.dataset.liveStart === "now");
+        });
+        state.liveAutoActivated = false;
         resetProbeUI();
         $("url-input").focus();
 
@@ -1898,26 +2050,37 @@ function setupEventListeners() {
 
     // Clip & Live drawers
     $("toggle-clip-btn").onclick = () => {
+        if ($("toggle-clip-btn").disabled) return;
         const active = !$("toggle-clip-btn").classList.contains("active");
         $("toggle-clip-btn").classList.toggle("active", active);
         $("clip-drawer").classList.toggle("hidden", !active);
         if (active) {
             $("toggle-live-btn").classList.remove("active");
             $("live-drawer").classList.add("hidden");
+            state.liveAutoActivated = false;
         }
+        updateOptionToggles();
         updateSubmitLabel();
         renderPreDownloadClipTimeline();
     };
     $("toggle-live-btn").onclick = () => {
+        if ($("toggle-live-btn").disabled) return;
         const active = !$("toggle-live-btn").classList.contains("active");
         $("toggle-live-btn").classList.toggle("active", active);
         $("live-drawer").classList.toggle("hidden", !active);
+        if (state.probeData?.single?.is_live && !isPlaylistActive()) {
+            state.liveAutoActivated = active;
+        } else {
+            state.liveAutoActivated = false;
+        }
         if (active) {
             $("toggle-clip-btn").classList.remove("active");
             $("clip-drawer").classList.add("hidden");
         }
+        updateOptionToggles();
         updateSubmitLabel();
         renderPreDownloadClipTimeline();
+        updateLiveDurationWarning();
     };
     document.querySelectorAll("[data-live-start]").forEach((btn) => {
         btn.onclick = () => {
@@ -1926,8 +2089,14 @@ function setupEventListeners() {
         };
     });
     $("live-duration-select").onchange = () => {
-        $("live-custom-wrap").classList.toggle("hidden", $("live-duration-select").value !== "custom");
+        const isCustom = $("live-duration-select").value === "custom";
+        $("live-custom-wrap").classList.toggle("hidden", !isCustom);
+        if (isCustom) $("live-custom-duration").focus();
+        updateLiveDurationWarning();
     };
+    $("live-custom-duration").addEventListener("input", updateLiveDurationWarning);
+    updateOptionToggles();
+    updateLiveDurationWarning();
 
     // Playlist scope & selection
     document.querySelectorAll("[data-scope]").forEach((btn) => {
@@ -2097,6 +2266,7 @@ function setupEventListeners() {
 
 async function boot() {
     setupEventListeners();
+    fetchSettings();
     fetchCookies();
     connectSSE();
 }
