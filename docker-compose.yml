@@ -7,8 +7,10 @@ services:
     volumes:
       # Shared read-only cookies folder (drop Netscape *.txt cookie files here)
       - ./cookies:/cookies:ro
-      # Persistent config, auto-updated yt-dlp binary, private session cookies, and temp downloads
+      # Lightweight persistent app data (settings, auto-updated yt-dlp binary, private session cookies)
       - ./data:/data
+      # Dedicated download & transcode directory (can be pointed to a NAS, separate disk, or tmpfs)
+      - ./downloads:/downloads
     environment:
       PORT: "5000"
       TZ: "UTC"

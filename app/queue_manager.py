@@ -614,7 +614,8 @@ class QueueManager:
         stderr_lines: deque[str] = deque(maxlen=40)
 
         try:
-            cookie_path = self._cookies.build_job_cookie_file(job.session_id, job.url, directory)
+            # Write temporary per-job cookies to local /data/tmp (never onto a separate/NAS downloads mount)
+            cookie_path = self._cookies.build_job_cookie_file(job.session_id, job.url, self._config.tmp_dir)
             cmd = self.build_ytdlp_command(job, directory, cookie_path)
             logger.info("Starting yt-dlp job %s (%s, site=%s)", job.id, job.mode, job.site_key)
 

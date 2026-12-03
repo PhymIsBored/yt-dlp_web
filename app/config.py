@@ -53,6 +53,7 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
 class AppConfig:
     port: int
     data_dir: Path
+    downloads_dir: Path
     cookies_dir: Path
     ytdlp_seed_path: Path
     default_channel: Channel
@@ -73,10 +74,6 @@ class AppConfig:
     @property
     def config_dir(self) -> Path:
         return self.data_dir / "config"
-
-    @property
-    def downloads_dir(self) -> Path:
-        return self.data_dir / "downloads"
 
     @property
     def ytdlp_dir(self) -> Path:
@@ -113,9 +110,14 @@ def load_config() -> AppConfig:
     raw_channel = os.environ.get("YTDLP_CHANNEL", "stable").strip().lower()
     default_channel: Channel = "nightly" if raw_channel == "nightly" else "stable"
 
+    data_dir = Path(os.environ.get("DATA_DIR", "./data")).resolve()
+    raw_downloads = os.environ.get("DOWNLOADS_DIR", "").strip()
+    downloads_dir = Path(raw_downloads).resolve() if raw_downloads else (data_dir / "downloads")
+
     cfg = AppConfig(
         port=_env_int("PORT", 5000, minimum=1),
-        data_dir=Path(os.environ.get("DATA_DIR", "./data")).resolve(),
+        data_dir=data_dir,
+        downloads_dir=downloads_dir,
         cookies_dir=Path(os.environ.get("COOKIES_DIR", "./cookies")).resolve(),
         ytdlp_seed_path=Path(os.environ.get("YTDLP_SEED_PATH", "/opt/yt-dlp/yt-dlp")),
         default_channel=default_channel,

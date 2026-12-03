@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 venv/
 data/
+downloads/
 cookies/*.txt
 .env
 *.tmp

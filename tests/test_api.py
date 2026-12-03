@@ -347,3 +347,17 @@ def test_live_ts_finalize_remux(test_config):
         assert final_path.suffix in {".mp4", ".mkv"}
 
     asyncio.run(_run())
+
+
+def test_downloads_dir_independent_from_data_dir(tmp_path: Path, monkeypatch):
+    from app.config import load_config
+
+    data_p = tmp_path / "local_data"
+    nas_dl_p = tmp_path / "nas_downloads"
+    monkeypatch.setenv("DATA_DIR", str(data_p))
+    monkeypatch.setenv("DOWNLOADS_DIR", str(nas_dl_p))
+    cfg = load_config()
+    assert cfg.data_dir == data_p.resolve()
+    assert cfg.downloads_dir == nas_dl_p.resolve()
+    assert cfg.downloads_dir.is_dir()
+    assert not (cfg.data_dir / "downloads").exists()

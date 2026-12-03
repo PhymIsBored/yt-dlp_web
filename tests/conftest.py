@@ -10,12 +10,14 @@ from app.config import AppConfig
 @pytest.fixture
 def test_config(tmp_path: Path) -> AppConfig:
     data_dir = tmp_path / "data"
+    downloads_dir = tmp_path / "downloads"
     cookies_dir = tmp_path / "cookies"
     cookies_dir.mkdir(parents=True, exist_ok=True)
     seed_path = tmp_path / "seed" / "yt-dlp"
     cfg = AppConfig(
         port=5000,
         data_dir=data_dir,
+        downloads_dir=downloads_dir,
         cookies_dir=cookies_dir,
         ytdlp_seed_path=seed_path,
         default_channel="stable",

@@ -21,7 +21,7 @@ A lightweight, self-hosted Docker web frontend for `yt-dlp` built with FastAPI, 
 ## Quick Start (Docker Compose)
 
 ```bash
-mkdir -p cookies data
+mkdir -p cookies data downloads
 docker compose up -d --build
 ```
 
@@ -32,7 +32,8 @@ Then open `http://localhost:5000` (or your LAN host IP).
 | Host Path | Container Path | Purpose |
 |---|---|---|
 | `./cookies` | `/cookies:ro` | Shared read-only folder for Netscape `*.txt` cookie files |
-| `./data` | `/data` | Persisted server settings, auto-updated `yt-dlp` binary, private session cookies, and temp download staging |
+| `./data` | `/data` | Lightweight persistent app state (settings, auto-updated `yt-dlp` binary, private session cookies) |
+| `./downloads` | `/downloads` | Dedicated download & transcode staging directory (can be mounted on a NAS, separate HDD, or `tmpfs`) |
 
 ### Environment Variables
 
@@ -41,6 +42,9 @@ Then open `http://localhost:5000` (or your LAN host IP).
 | `PORT` | `5000` | HTTP listen port |
 | `TZ` | `UTC` | Timezone for cron update schedule & logs |
 | `PUID` / `PGID` | `1000` | Unprivileged UID/GID used inside container |
+| `DATA_DIR` | `/data` | Persistent config, `yt-dlp` binary, and private session cookies path |
+| `DOWNLOADS_DIR` | `/downloads` | Temporary download & transcode directory (separate from `DATA_DIR`) |
+| `COOKIES_DIR` | `/cookies` | Shared read-only cookies bind mount |
 | `YTDLP_CHANNEL` | `stable` | Initial `yt-dlp` channel (`stable` or `nightly`) |
 | `YTDLP_UPDATE_CRON` | `0 4 * * *` | 5-field cron schedule for automatic `yt-dlp` updates |
 | `MAX_CONCURRENT_DOWNLOADS` | `4` | Global max simultaneous downloads |

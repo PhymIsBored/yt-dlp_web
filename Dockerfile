@@ -8,6 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PORT=5000 \
     DATA_DIR=/data \
+    DOWNLOADS_DIR=/downloads \
     COOKIES_DIR=/cookies \
     YTDLP_SEED_PATH=/opt/yt-dlp/yt-dlp \
     TZ=UTC
@@ -27,7 +28,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Fetch the official standalone yt-dlp zipimport executable (bundles yt-dlp-ejs)
-RUN mkdir -p /opt/yt-dlp /data /cookies \
+RUN mkdir -p /opt/yt-dlp /data /downloads /cookies \
     && python3 -c "import urllib.request; urllib.request.urlretrieve('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp', '/opt/yt-dlp/yt-dlp')" \
     && chmod 755 /opt/yt-dlp/yt-dlp \
     && /opt/yt-dlp/yt-dlp --version
@@ -37,7 +38,7 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh \
     && groupadd -g 1000 appuser \
     && useradd -u 1000 -g 1000 -m -s /bin/sh appuser \
-    && chown -R 1000:1000 /app /data /opt/yt-dlp
+    && chown -R 1000:1000 /app /data /downloads /opt/yt-dlp
 
 EXPOSE 5000
 
