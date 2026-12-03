@@ -31,6 +31,76 @@ logger = logging.getLogger(__name__)
 PART_FRAG_RE = re.compile(r"\.part-Frag\d+", re.IGNORECASE)
 IGNORED_PAYLOAD_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp", ".aria2")
 RESUMABLE_SUFFIXES = (".part", ".ytdl")
+MULTILINE_PREFIX_RE = re.compile(r"^(?P<idx>\d+):\s*")
+FFMPEG_SIZE_RE = re.compile(r"\bL?size=\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>KiB|kB|MiB|MB|GiB|GB|B)\b")
+FFMPEG_TIME_RE = re.compile(r"\btime=(?P<h>\d+):(?P<m>\d+):(?P<s>\d+(?:\.\d+)?)")
+FFMPEG_BITRATE_RE = re.compile(r"\bbitrate=\s*(?P<val>\d+(?:\.\d+)?)\s*kbits/s")
+FFMPEG_SPEED_RE = re.compile(r"\bspeed=\s*(?P<val>\d+(?:\.\d+)?)x")
+FFMPEG_DURATION_RE = re.compile(r"\bDuration:\s*(?P<h>\d+):(?P<m>\d+):(?P<s>\d+(?:\.\d+)?)")
+
+_SIZE_UNIT_MULT = {
+    "B": 1,
+    "kB": 1000,
+    "KiB": 1024,
+    "MB": 1_000_000,
+    "MiB": 1024 * 1024,
+    "GB": 1_000_000_000,
+    "GiB": 1024 * 1024 * 1024,
+}
+
+
+def parse_ffmpeg_progress_line(line: str) -> dict | None:
+    """Parse ffmpeg stderr status lines (size=... time=... bitrate=... speed=...) emitted by FFmpegFD."""
+    time_m = FFMPEG_TIME_RE.search(line)
+    size_m = FFMPEG_SIZE_RE.search(line)
+    if not time_m and not size_m:
+        return None
+    if "time=" not in line and "size=" not in line:
+        return None
+    result: dict = {}
+    if time_m:
+        result["time_seconds"] = (
+            int(time_m.group("h")) * 3600
+            + int(time_m.group("m")) * 60
+            + float(time_m.group("s"))
+        )
+    if size_m:
+        mult = _SIZE_UNIT_MULT.get(size_m.group("unit"), 1024)
+        result["size_bytes"] = int(float(size_m.group("val")) * mult)
+    spd_m = FFMPEG_SPEED_RE.search(line)
+    if spd_m:
+        result["speed_x"] = float(spd_m.group("val"))
+    br_m = FFMPEG_BITRATE_RE.search(line)
+    if br_m:
+        result["bitrate_bps"] = float(br_m.group("val")) * 1000.0 / 8.0
+    return result
+
+
+async def _iter_stream_lines(stream: asyncio.StreamReader):
+    """Incrementally yield lines split on either \\r or \\n without asyncio.readline 64KB buffer limits."""
+    buf = b""
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            if buf:
+                text = buf.decode("utf-8", errors="replace").strip()
+                if text:
+                    yield text
+            break
+        buf += chunk
+        # Normalize CR/LF and split incrementally
+        if b"\r" in buf or b"\n" in buf:
+            parts = re.split(rb"[\r\n]+", buf)
+            buf = parts.pop()
+            for part in parts:
+                text = part.decode("utf-8", errors="replace").strip()
+                if text:
+                    yield text
+        elif len(buf) > 16384:
+            text = buf.decode("utf-8", errors="replace").strip()
+            buf = b""
+            if text:
+                yield text
 
 
 def _safe_float(val: str | None) -> float | None:
@@ -454,12 +524,15 @@ class QueueManager:
         cmd = [
             *self._ytdlp.command_prefix(),
             "--no-playlist",
+            "--no-quiet",
             "--newline",
             "--progress",
             "--continue",
             "--no-warnings",
             "--no-simulate",
             "--windows-filenames",
+            "--downloader-args",
+            "ffmpeg:-stats -stats_period 0.35",
             "--print",
             "before_dl:YTDLP_META\t%(title)s\t%(thumbnail)s\t%(duration)s\t%(is_live)s",
             "--progress-template",
@@ -628,10 +701,12 @@ class QueueManager:
         stderr_lines: deque[str] = deque(maxlen=40)
 
         async def _exec_ytdlp(cmd: list[str]) -> int:
+            env = {**os.environ, "PYTHONUNBUFFERED": "1"}
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=env,
                 start_new_session=True,
             )
             self._active_procs[job.id] = proc
@@ -644,9 +719,23 @@ class QueueManager:
 
             last_emit = 0.0
             live_started_at = time.monotonic()
+            # Track per-stream progress for dual-stream DASH downloads (prefixed "1: ", "2: ")
+            stream_stats: dict[int, dict] = {}
+            last_ff_bytes = 0
+            last_ff_time = time.monotonic()
 
-            async def _handle_output_line(line: str, is_stderr: bool) -> None:
-                nonlocal last_emit
+            async def _handle_output_line(raw_text: str, is_stderr: bool) -> None:
+                nonlocal last_emit, last_ff_bytes, last_ff_time
+
+                # Strip optional multiline stream prefix added by BreaklineStatusPrinter ("1: ", "2: ")
+                stream_idx = 0
+                line = raw_text
+                m_idx = MULTILINE_PREFIX_RE.match(raw_text)
+                if m_idx:
+                    remainder = raw_text[m_idx.end() :]
+                    if remainder.startswith(("YTDLP_PROG\t", "YTDLP_POST\t", "YTDLP_META\t")):
+                        stream_idx = int(m_idx.group("idx"))
+                        line = remainder
 
                 if line.startswith("YTDLP_META\t"):
                     parts = line.split("\t")
@@ -665,11 +754,14 @@ class QueueManager:
                             job.is_live = True
                             job.status = "recording"
                             self._start_live_failsafe_timer(job)
+                        elif job.status == "starting":
+                            job.status_detail = "Connecting to media stream…"
                         await self._emit_job(job)
                     return
 
                 if line.startswith("YTDLP_POST\t"):
                     job.status = "processing"
+                    job.status_detail = "Merging / finalizing media…"
                     job.progress = 100.0
                     job.speed = None
                     job.eta = None
@@ -689,48 +781,155 @@ class QueueManager:
                     frag_cnt = _safe_int(parts[8])
                     elapsed = _safe_float(parts[9])
 
+                    if stream_idx > 0:
+                        stream_stats[stream_idx] = {
+                            "status": p_status,
+                            "downloaded": downloaded,
+                            "total": total or (downloaded if p_status == "finished" else 0),
+                            "speed": speed or 0.0 if p_status != "finished" else 0.0,
+                            "eta": eta if p_status != "finished" else 0.0,
+                            "frag_idx": frag_idx or 0,
+                            "frag_cnt": frag_cnt or 0,
+                        }
+
                     now = time.monotonic()
                     if p_status != "finished" and now - last_emit < 0.25:
                         return
                     last_emit = now
 
-                    job.downloaded_bytes = downloaded
-                    job.total_bytes = total
-                    job.speed = speed
-                    job.eta = eta
+                    if stream_idx > 0 and len(stream_stats) > 1:
+                        all_finished = all(st["status"] == "finished" for st in stream_stats.values())
+                        agg_dl = sum(st["downloaded"] for st in stream_stats.values())
+                        agg_tot = sum(st["total"] for st in stream_stats.values()) or None
+                        agg_spd = sum(st["speed"] for st in stream_stats.values()) or None
+                        etas = [st["eta"] for st in stream_stats.values() if st["eta"] is not None]
+                        agg_eta = max(etas) if etas else None
+                        agg_fidx = sum(st["frag_idx"] for st in stream_stats.values())
+                        agg_fcnt = sum(st["frag_cnt"] for st in stream_stats.values())
 
-                    if job.is_live:
-                        job.status = "recording"
-                        job.elapsed_recording = elapsed if elapsed is not None else (now - live_started_at)
-                        job.progress = None
-                    elif p_status == "finished":
-                        job.status = "processing"
-                        job.progress = 100.0
-                        job.speed = None
-                        job.eta = None
-                    else:
-                        job.status = "downloading"
-                        if total and total > 0:
-                            job.progress = min(100.0, round(downloaded * 100.0 / total, 1))
-                        elif frag_idx and frag_cnt and frag_cnt > 0:
-                            job.progress = min(100.0, round(frag_idx * 100.0 / frag_cnt, 1))
-                        else:
+                        job.downloaded_bytes = agg_dl
+                        job.total_bytes = agg_tot
+                        job.speed = agg_spd
+                        job.eta = agg_eta
+                        job.status_detail = None
+
+                        if job.is_live:
+                            job.status = "recording"
+                            job.elapsed_recording = elapsed if elapsed is not None else (now - live_started_at)
                             job.progress = None
+                        elif all_finished:
+                            job.status = "processing"
+                            job.progress = 100.0
+                            job.speed = None
+                            job.eta = None
+                        else:
+                            job.status = "downloading"
+                            if agg_tot and agg_tot > 0:
+                                job.progress = min(100.0, round(agg_dl * 100.0 / agg_tot, 1))
+                            elif agg_fcnt > 0:
+                                job.progress = min(100.0, round(agg_fidx * 100.0 / agg_fcnt, 1))
+                            else:
+                                job.progress = None
+                    else:
+                        job.downloaded_bytes = downloaded
+                        job.total_bytes = total
+                        job.speed = speed
+                        job.eta = eta
+                        job.status_detail = None
+
+                        if job.is_live:
+                            job.status = "recording"
+                            job.elapsed_recording = elapsed if elapsed is not None else (now - live_started_at)
+                            job.progress = None
+                        elif p_status == "finished":
+                            job.status = "processing"
+                            job.progress = 100.0
+                            job.speed = None
+                            job.eta = None
+                        else:
+                            job.status = "downloading"
+                            if total and total > 0:
+                                job.progress = min(100.0, round(downloaded * 100.0 / total, 1))
+                            elif frag_idx and frag_cnt and frag_cnt > 0:
+                                job.progress = min(100.0, round(frag_idx * 100.0 / frag_cnt, 1))
+                            else:
+                                job.progress = None
 
                     await self._emit_job(job)
                     return
 
+                # Parse FFmpegFD live progress lines on stderr (used for clips, livestreams, encrypted/non-native HLS)
                 if is_stderr:
+                    dur_m = FFMPEG_DURATION_RE.search(line)
+                    if dur_m and not job.duration:
+                        parsed_dur = (
+                            int(dur_m.group("h")) * 3600
+                            + int(dur_m.group("m")) * 60
+                            + float(dur_m.group("s"))
+                        )
+                        if parsed_dur > 0:
+                            job.duration = parsed_dur
+
+                    ff_prog = parse_ffmpeg_progress_line(line)
+                    if ff_prog is not None:
+                        now = time.monotonic()
+                        if now - last_emit < 0.25:
+                            return
+                        dt = max(0.05, now - last_ff_time)
+                        last_emit = now
+                        last_ff_time = now
+
+                        size_b = ff_prog.get("size_bytes")
+                        if size_b is not None and size_b >= 0:
+                            if size_b > last_ff_bytes:
+                                job.speed = (size_b - last_ff_bytes) / dt
+                                last_ff_bytes = size_b
+                            job.downloaded_bytes = size_b
+                        elif "bitrate_bps" in ff_prog and "speed_x" in ff_prog:
+                            job.speed = ff_prog["bitrate_bps"] * ff_prog["speed_x"]
+
+                        t_sec = ff_prog.get("time_seconds")
+                        spd_x = ff_prog.get("speed_x")
+                        job.status_detail = None
+
+                        if job.is_live:
+                            job.status = "recording"
+                            job.elapsed_recording = t_sec if t_sec is not None else (now - live_started_at)
+                            job.progress = None
+                        else:
+                            job.status = "downloading"
+                            if t_sec is not None and job.duration and job.duration > 0:
+                                pct = min(99.9, round(t_sec * 100.0 / job.duration, 1))
+                                job.progress = pct
+                                if size_b and pct > 2.0:
+                                    job.total_bytes = int(size_b * 100.0 / pct)
+                                if spd_x and spd_x > 0:
+                                    job.eta = max(0.0, (job.duration - t_sec) / spd_x)
+                        await self._emit_job(job)
+                        return
+
                     stderr_lines.append(line)
+                    return
+
+                # Surface helpful yt-dlp startup phase messages while status == "starting"
+                if job.status == "starting":
+                    detail: str | None = None
+                    low = line.lower()
+                    if "solving js" in low or "n challenge" in low:
+                        detail = "Solving JS challenge (Deno)…"
+                    elif "downloading webpage" in low or "extracting url" in low:
+                        detail = "Fetching page info…"
+                    elif "downloading player" in low or "downloading android" in low or "downloading tv" in low or "downloading m3u8" in low or "downloading mpd" in low:
+                        detail = "Loading stream manifest…"
+                    elif line.startswith("[info]") and "downloading" in low:
+                        detail = "Starting stream transfer…"
+                    if detail and detail != job.status_detail:
+                        job.status_detail = detail
+                        await self._emit_job(job)
 
             async def _drain_stream(stream: asyncio.StreamReader, is_stderr: bool) -> None:
-                while True:
-                    raw_line = await stream.readline()
-                    if not raw_line:
-                        break
-                    text = raw_line.decode("utf-8", errors="replace").strip()
-                    if text:
-                        await _handle_output_line(text, is_stderr=is_stderr)
+                async for text in _iter_stream_lines(stream):
+                    await _handle_output_line(text, is_stderr=is_stderr)
 
             assert proc.stdout is not None and proc.stderr is not None
             await asyncio.gather(
@@ -809,7 +1008,8 @@ class QueueManager:
             # Case 3: Normal completion or failure
             if rc != 0:
                 details = "\n".join(stderr_lines).strip()
-                summary = stderr_lines[-1] if stderr_lines else f"yt-dlp exited with code {rc}"
+                err_lines = [ln for ln in stderr_lines if ln.startswith("ERROR:")]
+                summary = err_lines[-1] if err_lines else (stderr_lines[-1] if stderr_lines else f"yt-dlp exited with code {rc}")
                 raise RuntimeError(summary + ("\n\n" + details if details and details != summary else ""))
 
             payload = find_payload(directory)
@@ -871,6 +1071,7 @@ class QueueManager:
             return
 
         job.status = "ready"
+        job.status_detail = None
         job.progress = 100.0
         job.completed_at = time.time()
         await self._emit_job(job)

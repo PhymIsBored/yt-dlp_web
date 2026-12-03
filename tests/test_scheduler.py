@@ -157,3 +157,106 @@ def test_build_ytdlp_command_variants(test_config, tmp_path: Path):
     cached_cmd = qm.build_ytdlp_command(auto_job, tmp_path, None, info_json_path=tmp_path / "cached.info.json")
     assert "--load-info-json" in cached_cmd
     assert auto_job.url not in cached_cmd
+
+
+def test_parse_ffmpeg_progress_line():
+    from app.queue_manager import parse_ffmpeg_progress_line
+
+    parsed = parse_ffmpeg_progress_line(
+        "frame=  254 fps=169 q=-1.0 size=   10240KiB time=00:01:30.50 bitrate= 925.4kbits/s speed=7.50x"
+    )
+    assert parsed is not None
+    assert parsed["size_bytes"] == 10240 * 1024
+    assert parsed["time_seconds"] == 90.5
+    assert parsed["speed_x"] == 7.5
+    assert parsed["bitrate_bps"] > 0
+    assert parse_ffmpeg_progress_line("[in#0/hls] Opening segment") is None
+
+
+@pytest.mark.asyncio
+async def test_multiline_dash_and_ffmpeg_cr_progress_streaming(test_config):
+    import os
+    import stat
+
+    # Fake yt-dlp emitting dual-stream DASH ("1: YTDLP_PROG...", "2: YTDLP_PROG...")
+    fake_dash = test_config.ytdlp_bin
+    fake_dash.write_text(
+        """#!/usr/bin/env python3
+import sys, time
+from pathlib import Path
+out_arg = sys.argv[sys.argv.index("-o") + 1]
+out_dir = Path(out_arg).parent
+print("[youtube] Downloading webpage", flush=True)
+print("[youtube] Solving JS challenges using deno", flush=True)
+print("YTDLP_META\\tBig Video\\tNA\\t100\\tFalse", flush=True)
+print("1: YTDLP_PROG\\tdownloading\\t200000000\\t600000000\\tNA\\t20000000\\t20\\t10\\t30\\t10", flush=True)
+print("2: YTDLP_PROG\\tdownloading\\t50000000\\t100000000\\tNA\\t5000000\\t10\\t5\\t10\\t10", flush=True)
+time.sleep(0.3)
+print("1: YTDLP_PROG\\tdownloading\\t400000000\\t600000000\\tNA\\t20000000\\t10\\t20\\t30\\t20", flush=True)
+print("2: YTDLP_PROG\\tfinished\\t100000000\\t100000000\\tNA\\t5000000\\t0\\t10\\t10\\t20", flush=True)
+(out_dir / "Big Video [id1].mkv").write_bytes(b"X" * 1024)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_dash, stat.S_IRWXU)
+
+    store = SettingsStore(test_config.settings_file, "nightly")
+    ytdlp = YtdlpManager(test_config, store)
+    cookies = CookieManager(test_config.cookies_dir, test_config.session_cookies_dir)
+    qm = QueueManager(test_config, ytdlp, cookies)
+
+    sid = str(uuid.uuid4())
+    sub = qm.subscribe(sid)
+    job = DownloadJob(id="dash-1", session_id=sid, url="https://youtube.com/watch?v=id1", site_key="youtube.com")
+    qm._jobs[job.id] = job
+    job.status = "starting"
+
+    await qm._run_download_job(job)
+
+    events = []
+    while not sub.empty():
+        events.append(sub.get_nowait()["data"])
+
+    dl_events = [e for e in events if e["status"] == "downloading"]
+    assert len(dl_events) >= 2, events
+    # Aggregated across stream 1 (400MB/600MB) + stream 2 (100MB/100MB) = 500MB/700MB (~71.4%)
+    last_dl = dl_events[-1]
+    assert last_dl["downloaded_bytes"] == 500_000_000
+    assert last_dl["total_bytes"] == 700_000_000
+    assert 70.0 <= last_dl["progress"] <= 72.0
+    assert job.status == "ready"
+
+    # Now test FFmpegFD \r-delimited stderr progress lines (without YTDLP_PROG)
+    fake_dash.write_text(
+        """#!/usr/bin/env python3
+import sys, time
+from pathlib import Path
+out_arg = sys.argv[sys.argv.index("-o") + 1]
+out_dir = Path(out_arg).parent
+print("YTDLP_META\\tHLS Movie\\tNA\\t100\\tFalse", flush=True)
+sys.stderr.write("  Duration: 00:01:40.00, start: 0.000000\\n")
+sys.stderr.write("frame=  100 fps=50 size=  10240KiB time=00:00:25.00 bitrate=3355.0kbits/s speed=4.0x\\r")
+sys.stderr.flush()
+time.sleep(0.3)
+sys.stderr.write("frame=  200 fps=50 size=  20480KiB time=00:00:50.00 bitrate=3355.0kbits/s speed=4.0x\\r")
+sys.stderr.flush()
+(out_dir / "HLS Movie [id2].mp4").write_bytes(b"Y" * 1024)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_dash, stat.S_IRWXU)
+
+    job2 = DownloadJob(id="ff-1", session_id=sid, url="https://example.com/hls.m3u8", site_key="example.com")
+    qm._jobs[job2.id] = job2
+    job2.status = "starting"
+    await qm._run_download_job(job2)
+
+    events2 = []
+    while not sub.empty():
+        events2.append(sub.get_nowait()["data"])
+    ff_dl = [e for e in events2 if e["status"] == "downloading"]
+    assert len(ff_dl) >= 2, events2
+    assert ff_dl[0]["progress"] == 25.0
+    assert ff_dl[-1]["progress"] == 50.0
+    assert ff_dl[-1]["downloaded_bytes"] == 20480 * 1024
+    assert job2.status == "ready"

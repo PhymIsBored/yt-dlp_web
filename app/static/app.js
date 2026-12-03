@@ -479,7 +479,7 @@ function formatTelemetryText(job) {
     if (job.status === "queued") {
         parts.push("Queued — waiting for available slot");
     } else if (job.status === "starting") {
-        parts.push("Fetching media stream…");
+        parts.push(job.status_detail || "Fetching media stream…");
     } else if (job.status === "downloading") {
         if (Number.isFinite(job.progress)) parts.push(`${job.progress.toFixed(1)}%`);
         const dl = formatBytes(job.downloaded_bytes);
@@ -527,12 +527,12 @@ function patchProgressInPlace(job) {
         card.dataset.status !== job.status ||
         card.dataset.title !== (job.title || job.url) ||
         card.dataset.thumb !== (job.thumbnail || "") ||
-        !["downloading", "recording", "transcoding"].includes(job.status)
+        !["starting", "downloading", "recording", "processing", "transcoding"].includes(job.status)
     ) {
         return false;
     }
     const fill = card.querySelector(".progress-fill");
-    if (fill && job.status !== "recording") {
+    if (fill && ["downloading", "transcoding"].includes(job.status)) {
         if (Number.isFinite(job.progress)) {
             fill.classList.remove("indeterminate");
             fill.style.width = `${Math.max(0, Math.min(100, job.progress))}%`;
@@ -1288,6 +1288,31 @@ async function uploadCookieFiles(fileList) {
 
 // ── SSE Connection ────────────────────────────────────────────────────────
 
+let sseFallbackTimer = null;
+
+function stopSseFallback() {
+    if (sseFallbackTimer) {
+        clearInterval(sseFallbackTimer);
+        sseFallbackTimer = null;
+    }
+}
+
+function startSseFallback() {
+    if (sseFallbackTimer) return;
+    sseFallbackTimer = setInterval(async () => {
+        try {
+            const res = await fetch("/api/queue", { cache: "no-store" });
+            if (!res.ok) return;
+            const snap = await res.json();
+            state.playlists.clear();
+            state.jobs.clear();
+            for (const pl of snap.playlists || []) state.playlists.set(pl.id, pl);
+            for (const job of snap.jobs || []) state.jobs.set(job.id, job);
+            renderQueue();
+        } catch {}
+    }, 2000);
+}
+
 function connectSSE() {
     if (state.eventSource) state.eventSource.close();
     const es = new EventSource("/api/events");
@@ -1295,10 +1320,12 @@ function connectSSE() {
 
     es.onopen = () => {
         $("sse-status").classList.add("hidden");
+        stopSseFallback();
     };
 
     es.onerror = () => {
         $("sse-status").classList.remove("hidden");
+        startSseFallback();
     };
 
     es.addEventListener("snapshot", (e) => {

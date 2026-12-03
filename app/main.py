@@ -144,6 +144,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         request.state.session_id = session_id
 
         response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
         if is_new:
             response.set_cookie(
                 key=SESSION_COOKIE_NAME,

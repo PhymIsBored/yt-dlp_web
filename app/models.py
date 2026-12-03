@@ -95,6 +95,7 @@ class DownloadJob:
     playlist_index: int | None = None
 
     status: JobStatus = "queued"
+    status_detail: str | None = None
     title: str | None = None
     thumbnail: str | None = None
     duration: float | None = None
@@ -163,6 +164,7 @@ class DownloadJob:
             "playlist_title": self.playlist_title,
             "playlist_index": self.playlist_index,
             "status": self.status,
+            "status_detail": self.status_detail,
             "title": self.title or self.url,
             "thumbnail": self.thumbnail,
             "duration": self.duration,
