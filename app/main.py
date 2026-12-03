@@ -161,6 +161,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def index():
         return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
+    @application.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        return FileResponse(
+            STATIC_DIR / "favicon.svg",
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @application.get("/api/health")
     async def health():
         return {
