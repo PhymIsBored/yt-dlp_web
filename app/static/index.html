@@ -356,18 +356,79 @@
                     <summary>How to export cookies from your browser</summary>
                     <div class="guide-content">
                         <p class="guide-note">
-                            Browsers prevent websites from automatically reading cookies belonging to other domains for security (Same-Origin Policy &amp; <code>HttpOnly</code>). Exporting a Netscape <code>cookies.txt</code> file is the standard workaround:
+                            Browsers isolate websites via Same-Origin Policy and hide <code>HttpOnly</code> login cookies, so this app cannot read your cookies automatically. Export a Netscape <code>.txt</code> file using one of the methods below:
                         </p>
-                        <ol>
-                            <li>Install an open-source Netscape cookie exporter extension:
-                                <strong>Get cookies.txt LOCALLY</strong> (Chrome / Edge / Brave) or
-                                <strong>cookies.txt</strong> (Firefox).
-                            </li>
-                            <li><strong>Tip for YouTube:</strong> Open a fresh <em>Private / Incognito</em> window, sign into your account, and navigate to <code>youtube.com/robots.txt</code>.</li>
-                            <li>Click the extension icon and export cookies in <strong>Netscape format</strong> (<code>.txt</code>).</li>
-                            <li>Close the Private window immediately (this prevents YouTube from rotating/invalidating your exported cookies).</li>
-                            <li>Upload the <code>.txt</code> file above (kept private to your browser) or place it into the server's bound <code>./cookies</code> Docker folder to share across your LAN.</li>
-                        </ol>
+
+                        <div class="guide-tabs" role="tablist" aria-label="Cookie export methods">
+                            <button type="button" class="guide-tab active" data-guide-tab="extension" role="tab" aria-selected="true">Browser Extension</button>
+                            <button type="button" class="guide-tab" data-guide-tab="cli" role="tab" aria-selected="false">yt-dlp CLI</button>
+                            <button type="button" class="guide-tab" data-guide-tab="folder" role="tab" aria-selected="false">Shared Folder</button>
+                        </div>
+
+                        <!-- Method 1: Browser Extension -->
+                        <div class="guide-panel" data-guide-panel="extension">
+                            <div class="guide-addons">
+                                <div class="guide-addon-row">
+                                    <strong>Chrome / Brave / Edge / Vivaldi / Opera</strong>
+                                    <span><strong>Get cookies.txt LOCALLY</strong> (by <em>kairi003</em> — MIT, offline, saves <code>.txt</code> directly) or <strong>Cookie-Editor</strong> (by <em>Moustachauve</em> — GPLv3, <em>Export &rarr; Netscape</em> to clipboard, then save as <code>.txt</code>).</span>
+                                </div>
+                                <div class="guide-addon-row">
+                                    <strong>Firefox / LibreWolf / Zen</strong>
+                                    <span><strong>cookies.txt</strong> (by <em>Lennon Hill</em> — GPLv3), <strong>Get cookies.txt LOCALLY</strong> (by <em>kairi003</em>), or <strong>Cookie-Editor</strong> (by <em>Moustachauve</em> — <em>Export &rarr; Netscape</em> to clipboard, then save as <code>.txt</code>).</span>
+                                </div>
+                                <div class="guide-addon-row">
+                                    <strong>Safari (macOS / iOS)</strong>
+                                    <span><strong>Cookie-Editor</strong> (by <em>Moustachauve</em>, free on Safari App Store — <em>Export &rarr; Netscape</em>, save as <code>.txt</code>) or use the <strong>yt-dlp CLI</strong> tab.</span>
+                                </div>
+                            </div>
+
+                            <div class="guide-callout guide-callout-warn">
+                                <strong>Security note:</strong> Avoid the older legacy Chrome extension named just <em>"Get cookies.txt"</em> (previously flagged as malware). Always verify you install <strong>Get cookies.txt LOCALLY</strong>.
+                            </div>
+
+                            <ol class="guide-steps">
+                                <li>Log into the target site in your browser.</li>
+                                <li><strong>For YouTube (prevents session rotation):</strong> Open a fresh <em>Private / Incognito</em> window, sign in, and visit <code>youtube.com/robots.txt</code>.</li>
+                                <li>Open the extension and export cookies for the <strong>current site</strong> in <strong>Netscape format</strong> (<code>.txt</code>).</li>
+                                <li>If you used a Private window for YouTube, close that window right away so YouTube doesn't rotate your exported cookies.</li>
+                                <li>Upload the <code>.txt</code> file above (private to your browser session).</li>
+                            </ol>
+                        </div>
+
+                        <!-- Method 2: yt-dlp CLI -->
+                        <div class="guide-panel hidden" data-guide-panel="cli">
+                            <p class="guide-subtext">
+                                If you have <code>yt-dlp</code> installed on your computer (no browser extension needed — especially handy for <strong>Safari</strong> or <strong>Firefox</strong>):
+                            </p>
+                            <div class="guide-code-wrap">
+                                <pre class="guide-code"><code id="cli-cookie-cmd">yt-dlp --cookies-from-browser firefox --cookies cookies.txt</code></pre>
+                                <button type="button" class="btn btn-secondary btn-sm" id="copy-cli-cookie-btn">Copy</button>
+                            </div>
+                            <div class="guide-callout guide-callout-warn">
+                                <strong>Privacy note:</strong> This dumps <em>all</em> cookies from that browser profile (not just one site) and may exceed the 2 MB upload limit on heavily used profiles. Use a clean profile or filter to one site first (e.g. <code>grep -E '^(# Netscape|(#HttpOnly_)?\.?(youtube|google)\.com\b)' cookies.txt &gt; youtube.txt</code>).
+                            </div>
+                            <ul class="guide-bullets">
+                                <li>Replace <code>firefox</code> with <code>chrome</code>, <code>brave</code>, <code>edge</code>, <code>chromium</code>, <code>safari</code>, <code>vivaldi</code>, or <code>opera</code>.</li>
+                                <li>Ignore the <em>"You must provide at least one URL"</em> message — <code>yt-dlp</code> still writes <code>cookies.txt</code> cleanly with zero network traffic.</li>
+                                <li><strong>Heads up:</strong> On Windows, recent Chromium browsers (Chrome/Edge v127+) use App-Bound Encryption which can block CLI cookie reading—use <strong>Firefox</strong> or a browser extension instead. On Linux Flatpak/Snap browsers, pass <code>firefox:/path/to/profile</code> if needed.</li>
+                            </ul>
+                        </div>
+
+                        <!-- Method 3: Shared Server Folder -->
+                        <div class="guide-panel hidden" data-guide-panel="folder">
+                            <p class="guide-subtext">
+                                Want to share cookies across all devices on your LAN without uploading them per browser?
+                            </p>
+                            <ol class="guide-steps">
+                                <li>Export a Netscape <code>.txt</code> file using either the <strong>Browser Extension</strong> or <strong>yt-dlp CLI</strong> method.</li>
+                                <li>Drop the file(s) (for example <code>youtube.txt</code>, <code>instagram.txt</code>) into the server's bind-mounted <code>./cookies</code> folder (mounted read-only at <code>/cookies</code>).</li>
+                                <li>Reopen this modal — files in <code>/cookies</code> appear automatically under <strong>Shared Server Cookies</strong>, where each browser can toggle them on or off.</li>
+                            </ol>
+                        </div>
+
+                        <div class="guide-callout">
+                            <strong>Tips:</strong> Export <strong>per-site</strong> files rather than your entire browser cookie jar so unrelated logins aren't shared. Cookies must be tab-separated Netscape format (not JSON), and you can delete or replace uploaded files anytime.
+                        </div>
                     </div>
                 </details>
             </div>

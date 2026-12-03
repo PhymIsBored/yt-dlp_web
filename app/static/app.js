@@ -1687,6 +1687,54 @@ function setupEventListeners() {
         dz.classList.remove("dragover");
         uploadCookieFiles(e.dataTransfer.files);
     });
+
+    // Cookie export guide tabs & CLI copy button
+    document.querySelectorAll("[data-guide-tab]").forEach((tab) => {
+        tab.onclick = () => {
+            const target = tab.dataset.guideTab;
+            document.querySelectorAll("[data-guide-tab]").forEach((t) => {
+                const active = t.dataset.guideTab === target;
+                t.classList.toggle("active", active);
+                t.setAttribute("aria-selected", active ? "true" : "false");
+            });
+            document.querySelectorAll("[data-guide-panel]").forEach((panel) => {
+                panel.classList.toggle("hidden", panel.dataset.guidePanel !== target);
+            });
+        };
+    });
+    const copyCliBtn = $("copy-cli-cookie-btn");
+    if (copyCliBtn) {
+        copyCliBtn.onclick = async () => {
+            const text = $("cli-cookie-cmd")?.textContent || "";
+            if (!text) return;
+            let copied = false;
+            try {
+                if (navigator.clipboard && window.isSecureContext) {
+                    await navigator.clipboard.writeText(text);
+                    copied = true;
+                }
+            } catch {}
+            if (!copied) {
+                try {
+                    const ta = document.createElement("textarea");
+                    ta.value = text;
+                    ta.setAttribute("readonly", "");
+                    ta.style.position = "fixed";
+                    ta.style.opacity = "0";
+                    document.body.appendChild(ta);
+                    ta.select();
+                    copied = document.execCommand("copy");
+                    ta.remove();
+                } catch {}
+            }
+            if (copied) {
+                copyCliBtn.textContent = "Copied!";
+                setTimeout(() => { copyCliBtn.textContent = "Copy"; }, 1800);
+            } else {
+                showToast("Select and copy the command manually");
+            }
+        };
+    }
 }
 
 async function boot() {
