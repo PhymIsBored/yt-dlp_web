@@ -14,7 +14,7 @@ A lightweight, self-hosted Docker web frontend for `yt-dlp` built with FastAPI, 
   - **HEVC Balanced**: `libx265` CRF 24, `hvc1`, max 1080p, `libopus` 128k (`.mp4`)
   - **HEVC Compact**: `libx265` CRF 29, `hvc1`, max 720p, `libopus` 64k (`.mp4`)
 - **Resumable Cancellations**: Cancelling preserves `.part` files so clicking **Resume** continues from where it stopped; dismissing or reloading cleans up partial files automatically.
-- **Smart Retention & Cleanup**: Completed files (including the original when transcoded) remain available for re-downloading, re-transcoding, or clipping until you dismiss the item, reload the page, or the stale TTL (`READY_TTL_SECONDS`) expires.
+- **Smart Retention & Cleanup**: Completed files (including the original when transcoded) remain available across page refreshes for re-downloading, re-transcoding, or clipping until you manually dismiss them or the stale TTL (`READY_TTL_SECONDS`, default 30 min) expires.
 - **Automated `yt-dlp` Updates (`stable` / `nightly`)**: Switch channels live in Settings or update on a configurable 5-field cron schedule (`YTDLP_UPDATE_CRON`, default daily at `04:00`) using atomic binary replacement without interrupting running downloads.
 - **Hybrid Cookies**: Bind-mount shared read-only `*.txt` Netscape cookie files into `/cookies`, and/or upload private per-browser cookie files via the UI with built-in export instructions.
 
@@ -53,7 +53,7 @@ Then open `http://localhost:5000` (or your LAN host IP).
 | `TRANSCODE_THREADS` | `0` | Optional ffmpeg CPU thread cap (`0` = auto) |
 | `TRANSCODE_RECOMMEND_MB` | `250` | Highlight **Shrink (HEVC)** on Ready videos larger than this (MB) |
 | `MAX_LIVE_DURATION_SECONDS` | `14400` | Failsafe max recording cap for livestreams (4 h) |
-| `READY_TTL_SECONDS` | `1800` | Max age for un-downloaded ready files (30 min) |
+| `READY_TTL_SECONDS` | `1800` | Max age for ready & downloaded files before auto-cleanup (30 min) |
 | `CANCELLED_TTL_SECONDS` | `3600` | Max age for abandoned cancelled/failed partial files (1 h) |
 | `ACTIVE_TTL_SECONDS` | `21600` | Failsafe max age for stuck active jobs (6 h) |
 | `CLEANUP_INTERVAL_SECONDS` | `300` | Stale cleanup interval (5 min) |

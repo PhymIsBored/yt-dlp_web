@@ -250,6 +250,8 @@ class YtdlpManager:
             "max_concurrent_per_site": self._config.max_concurrent_per_site,
             "max_concurrent_transcodes": self._config.max_concurrent_transcodes,
             "max_live_duration_seconds": self._config.max_live_duration_seconds,
+            "ready_ttl_seconds": self._config.ready_ttl_seconds,
+            "cancelled_ttl_seconds": self._config.cancelled_ttl_seconds,
         }
 
     async def _emit_status(self) -> None:

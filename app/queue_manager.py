@@ -118,6 +118,17 @@ def _safe_int(val: str | None) -> int | None:
     return int(f) if f is not None else None
 
 
+def _clip_duration_seconds(job: DownloadJob) -> float | None:
+    """Return the requested clip duration in seconds when clip bounds can be resolved."""
+    if job.clip_start is None and job.clip_end is None:
+        return None
+    start = max(0.0, job.clip_start or 0.0)
+    end = job.clip_end if job.clip_end is not None else job.duration
+    if end is not None and end > start:
+        return end - start
+    return None
+
+
 def find_payload(directory: Path) -> Path | None:
     if not directory.is_dir():
         return None
@@ -830,60 +841,82 @@ class QueueManager:
                     last_emit = now
 
                     if stream_idx > 0 and len(stream_stats) > 1:
-                        all_finished = all(st["status"] == "finished" for st in stream_stats.values())
-                        agg_dl = sum(st["downloaded"] for st in stream_stats.values())
-                        agg_tot = sum(st["total"] for st in stream_stats.values()) or None
-                        agg_spd = sum(st["speed"] for st in stream_stats.values()) or None
+                        is_done = all(st["status"] == "finished" for st in stream_stats.values())
+                        cur_dl = sum(st["downloaded"] for st in stream_stats.values())
+                        cur_tot = sum(st["total"] for st in stream_stats.values()) or None
+                        cur_spd = sum(st["speed"] for st in stream_stats.values()) or None
                         etas = [st["eta"] for st in stream_stats.values() if st["eta"] is not None]
-                        agg_eta = max(etas) if etas else None
-                        agg_fidx = sum(st["frag_idx"] for st in stream_stats.values())
-                        agg_fcnt = sum(st["frag_cnt"] for st in stream_stats.values())
-
-                        job.downloaded_bytes = agg_dl
-                        job.total_bytes = agg_tot
-                        job.speed = agg_spd
-                        job.eta = agg_eta
-                        job.status_detail = None
-
-                        if job.is_live:
-                            job.status = "recording"
-                            job.elapsed_recording = elapsed if elapsed is not None else (now - live_started_at)
-                            job.progress = None
-                        elif all_finished:
-                            job.status = "processing"
-                            job.progress = 100.0
-                            job.speed = None
-                            job.eta = None
-                        else:
-                            job.status = "downloading"
-                            if agg_tot and agg_tot > 0:
-                                job.progress = min(100.0, round(agg_dl * 100.0 / agg_tot, 1))
-                            elif agg_fcnt > 0:
-                                job.progress = min(100.0, round(agg_fidx * 100.0 / agg_fcnt, 1))
-                            else:
-                                job.progress = None
+                        cur_eta = max(etas) if etas else None
+                        cur_fidx = sum(st["frag_idx"] for st in stream_stats.values())
+                        cur_fcnt = sum(st["frag_cnt"] for st in stream_stats.values())
                     else:
-                        job.downloaded_bytes = downloaded
-                        job.total_bytes = total
-                        job.speed = speed
-                        job.eta = eta
-                        job.status_detail = None
+                        is_done = p_status == "finished"
+                        cur_dl = downloaded
+                        cur_tot = total
+                        cur_spd = speed
+                        cur_eta = eta
+                        cur_fidx = frag_idx or 0
+                        cur_fcnt = frag_cnt or 0
 
-                        if job.is_live:
-                            job.status = "recording"
-                            job.elapsed_recording = elapsed if elapsed is not None else (now - live_started_at)
-                            job.progress = None
-                        elif p_status == "finished":
-                            job.status = "processing"
-                            job.progress = 100.0
-                            job.speed = None
-                            job.eta = None
+                    job.downloaded_bytes = cur_dl
+                    job.speed = cur_spd
+                    job.status_detail = None
+
+                    if job.is_live:
+                        job.total_bytes = cur_tot
+                        job.eta = cur_eta
+                        job.status = "recording"
+                        job.elapsed_recording = elapsed if elapsed is not None else (now - live_started_at)
+                        job.progress = None
+                    elif is_done:
+                        job.total_bytes = cur_tot
+                        job.status = "processing"
+                        job.progress = 100.0
+                        job.speed = None
+                        job.eta = None
+                    else:
+                        job.status = "downloading"
+                        is_clip = job.clip_start is not None or job.clip_end is not None
+                        clip_dur = _clip_duration_seconds(job) if is_clip else None
+                        clip_ratio = (
+                            (clip_dur / job.duration)
+                            if (clip_dur and job.duration and job.duration > 0 and clip_dur < job.duration)
+                            else None
+                        )
+                        if clip_ratio is not None:
+                            if cur_tot and cur_tot > 0:
+                                job.full_video_bytes = cur_tot
+                            if cur_fcnt > 0 and cur_fidx > 0:
+                                job.progress = min(99.9, round(cur_fidx * 100.0 / cur_fcnt, 1))
+                                if cur_dl > 0:
+                                    job.total_bytes = max(cur_dl, int(cur_dl * cur_fcnt / cur_fidx))
+                                elif cur_tot and cur_tot > 0:
+                                    job.total_bytes = max(cur_dl, int(cur_tot * clip_ratio))
+                                job.eta = (
+                                    max(0.0, (job.total_bytes - cur_dl) / cur_spd)
+                                    if (job.total_bytes and cur_spd and cur_spd > 0)
+                                    else None
+                                )
+                            elif cur_tot and cur_tot > 0:
+                                est_clip = max(cur_dl, int(cur_tot * clip_ratio))
+                                job.total_bytes = est_clip
+                                job.progress = min(99.9, round(cur_dl * 100.0 / est_clip, 1))
+                                job.eta = (
+                                    max(0.0, (est_clip - cur_dl) / cur_spd)
+                                    if (cur_spd and cur_spd > 0)
+                                    else None
+                                )
+                            else:
+                                job.total_bytes = None
+                                job.progress = None
+                                job.eta = None
                         else:
-                            job.status = "downloading"
-                            if total and total > 0:
-                                job.progress = min(100.0, round(downloaded * 100.0 / total, 1))
-                            elif frag_idx and frag_cnt and frag_cnt > 0:
-                                job.progress = min(100.0, round(frag_idx * 100.0 / frag_cnt, 1))
+                            job.total_bytes = cur_tot
+                            job.eta = cur_eta
+                            if cur_tot and cur_tot > 0:
+                                job.progress = min(100.0, round(cur_dl * 100.0 / cur_tot, 1))
+                            elif cur_fcnt > 0 and cur_fidx > 0:
+                                job.progress = min(100.0, round(cur_fidx * 100.0 / cur_fcnt, 1))
                             else:
                                 job.progress = None
 
@@ -930,13 +963,24 @@ class QueueManager:
                             job.progress = None
                         else:
                             job.status = "downloading"
-                            if t_sec is not None and job.duration and job.duration > 0:
-                                pct = min(99.9, round(t_sec * 100.0 / job.duration, 1))
+                            is_clip = job.clip_start is not None or job.clip_end is not None
+                            clip_dur = _clip_duration_seconds(job) if is_clip else None
+                            target_dur = clip_dur or job.duration
+                            if t_sec is not None and target_dur and target_dur > 0:
+                                pct = min(99.9, round(t_sec * 100.0 / target_dur, 1))
                                 job.progress = pct
                                 if size_b and pct > 2.0:
-                                    job.total_bytes = int(size_b * 100.0 / pct)
+                                    est_total = int(size_b * 100.0 / pct)
+                                    job.total_bytes = est_total
+                                    if (
+                                        clip_dur
+                                        and job.duration
+                                        and job.duration > clip_dur
+                                        and not job.full_video_bytes
+                                    ):
+                                        job.full_video_bytes = int(est_total * job.duration / clip_dur)
                                 if spd_x and spd_x > 0:
-                                    job.eta = max(0.0, (job.duration - t_sec) / spd_x)
+                                    job.eta = max(0.0, (target_dur - t_sec) / spd_x)
                         await self._emit_job(job)
                         return
 
@@ -1425,6 +1469,7 @@ class QueueManager:
             status="processing",
             title=f"{base_title} [Clip {start_label}–{end_label}]"[:300],
             thumbnail=source.thumbnail,
+            duration=source.duration,
             progress=0.0,
         )
         self._jobs[clip_job.id] = clip_job
@@ -1515,16 +1560,16 @@ class QueueManager:
         return True
 
     async def mark_downloaded(self, job: DownloadJob) -> None:
-        """Mark job as downloaded once the browser completes transfer; keep files until dismiss/reload/TTL."""
+        """Mark job as downloaded once the browser completes transfer; keep files until dismiss or TTL expiry."""
         if job.id not in self._jobs:
             return
         job.status = "downloaded"
         job.completed_at = time.time()
         await self._emit_job(job)
-        logger.info("Marked download %s as downloaded (retained until dismiss/reload)", job.id)
+        logger.info("Marked download %s as downloaded (retained until dismiss or TTL expiry)", job.id)
 
     async def cleanup_ephemeral_for_session(self, session_id: str) -> int:
-        """Called on page reload: remove cancelled & downloaded items and delete partial files."""
+        """Remove cancelled & downloaded items for a session and delete their files."""
         to_remove = [
             j
             for j in self._jobs.values()

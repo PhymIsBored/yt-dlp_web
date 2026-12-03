@@ -24,6 +24,8 @@ const state = {
     openTranscodeMenuId: null,
     openClipCardId: null,
     clipDrafts: new Map(),
+    pendingQueueRender: false,
+    lastQueueSig: "",
     settings: {
         ytdlp_channel: "stable",
         ytdlp_version: null,
@@ -34,6 +36,8 @@ const state = {
         last_update_status: "idle",
         last_update_message: null,
         transcode_recommend_mb: 250,
+        ready_ttl_seconds: 1800,
+        cancelled_ttl_seconds: 3600,
     },
     cookies: { shared: [], private: [] },
     eventSource: null,
@@ -73,6 +77,140 @@ function formatEta(seconds) {
 function formatDateTime(ts) {
     if (!Number.isFinite(ts) || ts <= 0) return "—";
     return new Date(ts * 1000).toLocaleString();
+}
+
+function formatTtlDuration(seconds) {
+    const secs = Number(seconds);
+    if (!Number.isFinite(secs) || secs <= 0) return "30 min";
+    const mins = Math.round(secs / 60);
+    if (mins < 60) return `${mins} min`;
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    if (remMins === 0) return hours === 1 ? "1 hour" : `${hours} hours`;
+    return `${hours}h ${remMins}m`;
+}
+
+function parseTimestampClient(raw) {
+    const text = (raw || "").trim();
+    if (!text) return { ok: true, value: null };
+    const m = /^(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)$|^(\d+(?:\.\d+)?)$/.exec(text);
+    if (!m) return { ok: false, value: null };
+    if (m[4] !== undefined) return { ok: true, value: Number(m[4]) };
+    const h = Number(m[1] || 0);
+    const mins = Number(m[2]);
+    const secs = Number(m[3]);
+    if (mins >= 60 || secs >= 60) return { ok: false, value: null };
+    return { ok: true, value: h * 3600 + mins * 60 + secs };
+}
+
+function computeClipGeometry(clipStart, clipEnd, duration) {
+    if (!Number.isFinite(duration) || duration <= 0) return null;
+    if (clipStart == null && clipEnd == null) return null;
+    const start = Math.max(0, Math.min(duration, Number(clipStart || 0)));
+    const end = clipEnd != null ? Math.max(start, Math.min(duration, Number(clipEnd))) : duration;
+    const clipDur = Math.max(0, end - start);
+    const ratio = Math.max(0, Math.min(1, clipDur / duration));
+    const rawLeft = (start / duration) * 100;
+    const rawWidth = ratio * 100;
+    const winWidth = Math.max(6, Math.min(100, rawWidth));
+    const winLeft = Math.max(0, Math.min(100 - winWidth, rawLeft));
+    const pctNum = ratio * 100;
+    const pctText = pctNum <= 0 ? "0%" : (pctNum < 1 ? "<1%" : `${Math.round(pctNum)}%`);
+    return { start, end, clipDur, ratio, winLeft, winWidth, pctText };
+}
+
+function getSelectedProbeEstimatedBytes() {
+    const s = state.probeData?.single;
+    if (!s || isPlaylistActive()) return null;
+    if (state.mode === "audio") return s.best_audio_size || null;
+    const resVal = $("resolution-select")?.value || "best";
+    if (resVal === "best") return s.best_video_size || null;
+    const h = Number(resVal);
+    const match = (s.resolutions || []).find((r) => r.height === h);
+    return match?.estimated_size || null;
+}
+
+function renderPreDownloadClipTimeline() {
+    const el = $("clip-preview-timeline");
+    if (!el) return;
+    const clipOpen = $("toggle-clip-btn")?.classList.contains("active");
+    const single = !isPlaylistActive() ? state.probeData?.single : null;
+    const dur = single?.duration;
+    if (!clipOpen || !Number.isFinite(dur) || dur <= 0 || single?.is_live) {
+        el.classList.add("hidden");
+        el.innerHTML = "";
+        return;
+    }
+
+    const startParsed = parseTimestampClient($("clip-start").value);
+    const endParsed = parseTimestampClient($("clip-end").value);
+    if (!startParsed.ok || !endParsed.ok) {
+        el.classList.remove("hidden");
+        el.innerHTML = '<div class="clip-timeline-labels"><span class="clip-timeline-summary warn">Enter timestamps as MM:SS, HH:MM:SS, or seconds</span></div>';
+        return;
+    }
+
+    const startVal = startParsed.value;
+    const endVal = endParsed.value;
+    if (startVal != null && endVal != null && endVal <= startVal) {
+        el.classList.remove("hidden");
+        el.innerHTML = '<div class="clip-timeline-labels"><span class="clip-timeline-summary warn">End time must be greater than start time</span></div>';
+        return;
+    }
+    if (startVal != null && startVal >= dur) {
+        el.classList.remove("hidden");
+        el.innerHTML = `<div class="clip-timeline-labels"><span class="clip-timeline-summary warn">Start time exceeds video length (${formatDuration(dur)})</span></div>`;
+        return;
+    }
+
+    const geom = computeClipGeometry(startVal ?? 0, endVal ?? dur, dur);
+    if (!geom) {
+        el.classList.add("hidden");
+        el.innerHTML = "";
+        return;
+    }
+
+    const isPartial = startVal != null || endVal != null;
+    const fullBytes = getSelectedProbeEstimatedBytes();
+    const estClipBytes = fullBytes && geom.ratio > 0 ? Math.round(fullBytes * geom.ratio) : null;
+
+    let summary = isPartial
+        ? `Partial clip: ${formatDuration(geom.start)}–${formatDuration(geom.end)} (${geom.pctText} of ${formatDuration(dur)})`
+        : `Full video (${formatDuration(dur)}) — set Start or End to download only a clip`;
+    if (isPartial && estClipBytes && fullBytes) {
+        summary += ` · ~${formatBytes(estClipBytes)} of ~${formatBytes(fullBytes)}`;
+    }
+
+    el.classList.remove("hidden");
+    el.innerHTML = "";
+
+    const wrap = document.createElement("div");
+    wrap.className = "clip-timeline-wrap";
+
+    const track = document.createElement("div");
+    track.className = "progress-track clip-timeline-track";
+    const win = document.createElement("div");
+    win.className = "clip-timeline-window";
+    win.style.left = `${geom.winLeft}%`;
+    win.style.width = `${geom.winWidth}%`;
+    const fill = document.createElement("div");
+    fill.className = "clip-preview-window-fill";
+    win.appendChild(fill);
+    track.appendChild(win);
+
+    const labels = document.createElement("div");
+    labels.className = "clip-timeline-labels";
+    const leftLbl = document.createElement("span");
+    leftLbl.textContent = "0:00";
+    const midLbl = document.createElement("span");
+    midLbl.className = "clip-timeline-summary";
+    midLbl.textContent = summary;
+    const rightLbl = document.createElement("span");
+    rightLbl.textContent = formatDuration(dur);
+    labels.append(leftLbl, midLbl, rightLbl);
+
+    wrap.append(track, labels);
+    el.appendChild(wrap);
 }
 
 function isValidUrl(value) {
@@ -214,6 +352,7 @@ function resetProbeUI() {
     $("preview-duration-badge").classList.add("hidden");
     setResolutionOptions(null, null);
     updateSubmitLabel();
+    renderPreDownloadClipTimeline();
 }
 
 function updateSubmitLabel() {
@@ -378,6 +517,7 @@ function renderProbePreview() {
     }
 
     updateSubmitLabel();
+    renderPreDownloadClipTimeline();
 }
 
 function runProbe(url) {
@@ -476,16 +616,27 @@ function statusRank(status) {
 
 function formatTelemetryText(job) {
     const parts = [];
+    const isClip = job.clip_start != null || job.clip_end != null;
     if (job.status === "queued") {
         parts.push("Queued — waiting for available slot");
     } else if (job.status === "starting") {
         parts.push(job.status_detail || "Fetching media stream…");
     } else if (job.status === "downloading") {
-        if (Number.isFinite(job.progress)) parts.push(`${job.progress.toFixed(1)}%`);
+        if (Number.isFinite(job.progress)) {
+            parts.push(isClip ? `Clip ${job.progress.toFixed(1)}%` : `${job.progress.toFixed(1)}%`);
+        }
         const dl = formatBytes(job.downloaded_bytes);
         const tot = formatBytes(job.total_bytes);
-        if (dl && tot) parts.push(`${dl} / ${tot}`);
-        else if (dl) parts.push(dl);
+        if (isClip && dl && tot) {
+            const fullStr = job.full_video_bytes && job.full_video_bytes > job.total_bytes
+                ? ` (full ~${formatBytes(job.full_video_bytes)})`
+                : "";
+            parts.push(`${dl} / ~${tot} est.${fullStr}`);
+        } else if (dl && tot) {
+            parts.push(`${dl} / ${tot}`);
+        } else if (dl) {
+            parts.push(dl);
+        }
         if (job.speed) parts.push(`${formatBytes(job.speed)}/s`);
         if (Number.isFinite(job.eta)) parts.push(`ETA ${formatEta(job.eta)}`);
     } else if (job.status === "recording") {
@@ -507,7 +658,8 @@ function formatTelemetryText(job) {
         if (job.final_size) parts.push(formatBytes(job.final_size));
         if (job.filename) parts.push(job.filename);
     } else if (job.status === "downloaded") {
-        parts.push("Saved — kept on server until dismissed or page reload");
+        const ttlLabel = formatTtlDuration(state.settings.ready_ttl_seconds);
+        parts.push(`Saved — kept on server for ${ttlLabel} or until dismissed`);
         if (job.final_size) parts.push(formatBytes(job.final_size));
         if (job.filename) parts.push(job.filename);
     } else if (job.status === "cancelled") {
@@ -523,10 +675,12 @@ function formatTelemetryText(job) {
 function patchProgressInPlace(job) {
     const card = document.querySelector(`.job-card[data-job-id="${CSS.escape(job.id)}"]`);
     if (!card) return false;
+    const durKey = job.duration ? String(Math.round(job.duration)) : "";
     if (
         card.dataset.status !== job.status ||
         card.dataset.title !== (job.title || job.url) ||
         card.dataset.thumb !== (job.thumbnail || "") ||
+        card.dataset.duration !== durKey ||
         !["starting", "downloading", "recording", "processing", "transcoding"].includes(job.status)
     ) {
         return false;
@@ -555,6 +709,7 @@ function createJobCard(job) {
     card.dataset.status = job.status;
     card.dataset.title = job.title || job.url;
     card.dataset.thumb = job.thumbnail || "";
+    card.dataset.duration = job.duration ? String(Math.round(job.duration)) : "";
 
     // Thumbnail
     const thumbWrap = document.createElement("div");
@@ -656,10 +811,11 @@ function createJobCard(job) {
 
     main.appendChild(badges);
 
-    // Progress bar for active states
+    // Progress bar for active states (with Timeline Range Bar when downloading/cutting a partial clip)
     if (["queued", "starting", "downloading", "recording", "processing", "transcoding"].includes(job.status)) {
-        const track = document.createElement("div");
-        track.className = "progress-track";
+        const isClip = !job.is_live && (job.clip_start != null || job.clip_end != null);
+        const clipGeom = isClip ? computeClipGeometry(job.clip_start, job.clip_end, job.duration) : null;
+
         const fill = document.createElement("div");
         fill.className = "progress-fill";
 
@@ -680,8 +836,65 @@ function createJobCard(job) {
             fill.classList.add("indeterminate");
         }
 
-        track.appendChild(fill);
-        main.appendChild(track);
+        if (isClip && clipGeom) {
+            const wrap = document.createElement("div");
+            wrap.className = "clip-timeline-wrap";
+
+            const track = document.createElement("div");
+            track.className = "progress-track clip-timeline-track";
+            const clipRangeStr = `${formatDuration(clipGeom.start)}–${formatDuration(clipGeom.end)}`;
+            track.title = `Downloading partial clip ${clipRangeStr} (${clipGeom.pctText} of ${formatDuration(job.duration)} video)`;
+
+            const win = document.createElement("div");
+            win.className = `clip-timeline-window${job.status === "transcoding" ? " transcoding" : ""}`;
+            win.style.left = `${clipGeom.winLeft}%`;
+            win.style.width = `${clipGeom.winWidth}%`;
+            win.appendChild(fill);
+            track.appendChild(win);
+
+            const labels = document.createElement("div");
+            labels.className = "clip-timeline-labels";
+            const leftLbl = document.createElement("span");
+            leftLbl.textContent = "0:00";
+            const midLbl = document.createElement("span");
+            midLbl.className = "clip-timeline-summary";
+            midLbl.textContent = `Partial clip: ${clipRangeStr} (${clipGeom.pctText} of ${formatDuration(job.duration)})`;
+            const rightLbl = document.createElement("span");
+            rightLbl.textContent = formatDuration(job.duration);
+            labels.append(leftLbl, midLbl, rightLbl);
+
+            wrap.append(track, labels);
+            main.appendChild(wrap);
+        } else if (isClip) {
+            const wrap = document.createElement("div");
+            wrap.className = "clip-timeline-wrap";
+
+            const track = document.createElement("div");
+            track.className = "progress-track clip-timeline-track";
+            const win = document.createElement("div");
+            win.className = `clip-timeline-window${job.status === "transcoding" ? " transcoding" : ""}`;
+            win.style.left = "20%";
+            win.style.width = "60%";
+            win.appendChild(fill);
+            track.appendChild(win);
+
+            const labels = document.createElement("div");
+            labels.className = "clip-timeline-labels";
+            const midLbl = document.createElement("span");
+            midLbl.className = "clip-timeline-summary";
+            const s = formatDuration(job.clip_start || 0);
+            const e = job.clip_end != null ? formatDuration(job.clip_end) : "end";
+            midLbl.textContent = `Partial clip: ${s}–${e} (not downloading full video)`;
+            labels.appendChild(midLbl);
+
+            wrap.append(track, labels);
+            main.appendChild(wrap);
+        } else {
+            const track = document.createElement("div");
+            track.className = "progress-track";
+            track.appendChild(fill);
+            main.appendChild(track);
+        }
     }
 
     // Telemetry line
@@ -769,7 +982,7 @@ function createJobCard(job) {
             xcBtn.onclick = (e) => {
                 e.stopPropagation();
                 state.openTranscodeMenuId = state.openTranscodeMenuId === job.id ? null : job.id;
-                renderQueue();
+                renderQueue({ force: true });
             };
             menuWrap.appendChild(xcBtn);
 
@@ -808,9 +1021,11 @@ function createJobCard(job) {
         clipBtn.className = `btn btn-sm ${clipOpen ? "btn-primary" : "btn-secondary"}`;
         clipBtn.textContent = clipOpen ? "Clip ▴" : "Clip";
         clipBtn.title = "Cut a clip from this downloaded file on the server";
-        clipBtn.onclick = () => {
+        clipBtn.onclick = (e) => {
+            e.stopPropagation();
+            state.openTranscodeMenuId = null;
             state.openClipCardId = clipOpen ? null : job.id;
-            renderQueue();
+            renderQueue({ force: true });
         };
         actions.appendChild(clipBtn);
 
@@ -850,6 +1065,15 @@ function createJobCard(job) {
 
         const drawer = document.createElement("div");
         drawer.className = "job-clip-drawer";
+        drawer.dataset.clipJobId = job.id;
+        drawer.onclick = (e) => e.stopPropagation();
+        drawer.addEventListener("focusout", () => {
+            setTimeout(() => {
+                if (!isEditingQueueInput() && state.pendingQueueRender) {
+                    renderQueue();
+                }
+            }, 150);
+        });
 
         const row = document.createElement("div");
         row.className = "clip-drawer-row";
@@ -861,6 +1085,10 @@ function createJobCard(job) {
         startIn.type = "text";
         startIn.placeholder = "00:00";
         startIn.maxLength = 16;
+        startIn.autocomplete = "off";
+        startIn.setAttribute("autocorrect", "off");
+        startIn.setAttribute("autocapitalize", "off");
+        startIn.spellcheck = false;
         startIn.value = draft.start;
         startIn.oninput = () => { draft.start = startIn.value; draft.error = ""; };
         startLbl.appendChild(startIn);
@@ -872,6 +1100,10 @@ function createJobCard(job) {
         endIn.type = "text";
         endIn.placeholder = job.duration ? formatDuration(job.duration) : "End";
         endIn.maxLength = 16;
+        endIn.autocomplete = "off";
+        endIn.setAttribute("autocorrect", "off");
+        endIn.setAttribute("autocapitalize", "off");
+        endIn.spellcheck = false;
         endIn.value = draft.end;
         endIn.oninput = () => { draft.end = endIn.value; draft.error = ""; };
         endLbl.appendChild(endIn);
@@ -921,17 +1153,17 @@ function createJobCard(job) {
                 const data = await res.json();
                 if (!res.ok) {
                     draft.error = data.detail || "Could not create clip.";
-                    renderQueue();
+                    renderQueue({ force: true });
                     return;
                 }
                 state.openClipCardId = null;
                 state.clipDrafts.delete(job.id);
                 state.jobs.set(data.id, data);
-                renderQueue();
+                renderQueue({ force: true });
                 showToast("Creating clip…");
             } catch {
                 draft.error = "Network error creating clip.";
-                renderQueue();
+                renderQueue({ force: true });
             }
         };
 
@@ -941,7 +1173,7 @@ function createJobCard(job) {
         closeBtn.textContent = "Cancel";
         closeBtn.onclick = () => {
             state.openClipCardId = null;
-            renderQueue();
+            renderQueue({ force: true });
         };
 
         row.append(goBtn, closeBtn);
@@ -1048,7 +1280,35 @@ function createPlaylistCard(group, jobs) {
     return card;
 }
 
-function renderQueue() {
+function isEditingQueueInput() {
+    const active = document.activeElement;
+    if (!active) return false;
+    const drawer = active.closest?.(".job-clip-drawer");
+    if (!drawer) return false;
+    const listEl = $("queue-list");
+    if (!listEl || !listEl.contains(drawer)) return false;
+    const jobId = drawer.dataset.clipJobId;
+    return Boolean(jobId && state.jobs.has(jobId));
+}
+
+function queueSignature(jobsMap, playlistsMap) {
+    const jobs = [...jobsMap.values()]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((j) => [
+            j.id, j.status, j.status_detail || "", j.title || "", j.thumbnail || "",
+            j.duration || 0, j.progress ?? "", j.downloaded_bytes || 0, j.total_bytes || 0,
+            j.full_video_bytes || 0, j.speed || 0, j.eta ?? "", j.final_size || 0,
+            j.original_size || 0, j.filename || "", j.has_original ? 1 : 0,
+            j.transcoded_preset || "", j.transcode_speed || "", j.resumable ? 1 : 0,
+            j.error || "", j.playlist_group_id || "", j.clip_start ?? "", j.clip_end ?? "",
+        ]);
+    const pls = [...playlistsMap.values()]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((p) => [p.id, p.title || ""]);
+    return JSON.stringify([jobs, pls]);
+}
+
+function renderQueue({ force = false } = {}) {
     const listEl = $("queue-list");
     const allJobs = [...state.jobs.values()];
     $("queue-count").textContent = String(allJobs.length);
@@ -1057,6 +1317,18 @@ function renderQueue() {
     const hasClearable = allJobs.some((j) => ["downloaded", "cancelled", "failed"].includes(j.status));
     $("clear-finished-btn").classList.toggle("hidden", !hasClearable);
 
+    state.lastQueueSig = queueSignature(state.jobs, state.playlists);
+
+    // Never destroy the queue DOM while the user is typing inside a clip drawer (prevents closing mobile/tablet keyboards)
+    if (!force && isEditingQueueInput()) {
+        state.pendingQueueRender = true;
+        for (const job of allJobs) {
+            patchProgressInPlace(job);
+        }
+        return;
+    }
+
+    state.pendingQueueRender = false;
     listEl.innerHTML = "";
     if (allJobs.length === 0) return;
 
@@ -1326,10 +1598,14 @@ function startSseFallback() {
             const res = await fetch("/api/queue", { cache: "no-store" });
             if (!res.ok) return;
             const snap = await res.json();
-            state.playlists.clear();
-            state.jobs.clear();
-            for (const pl of snap.playlists || []) state.playlists.set(pl.id, pl);
-            for (const job of snap.jobs || []) state.jobs.set(job.id, job);
+            const nextPlaylists = new Map();
+            const nextJobs = new Map();
+            for (const pl of snap.playlists || []) nextPlaylists.set(pl.id, pl);
+            for (const job of snap.jobs || []) nextJobs.set(job.id, job);
+            const sig = queueSignature(nextJobs, nextPlaylists);
+            if (sig === state.lastQueueSig) return;
+            state.playlists = nextPlaylists;
+            state.jobs = nextJobs;
             renderQueue();
         } catch {}
     }, 2000);
@@ -1352,15 +1628,20 @@ function connectSSE() {
 
     es.addEventListener("snapshot", (e) => {
         const snap = JSON.parse(e.data);
-        state.jobs.clear();
-        state.playlists.clear();
-        for (const pl of snap.playlists || []) state.playlists.set(pl.id, pl);
-        for (const job of snap.jobs || []) state.jobs.set(job.id, job);
+        const nextPlaylists = new Map();
+        const nextJobs = new Map();
+        for (const pl of snap.playlists || []) nextPlaylists.set(pl.id, pl);
+        for (const job of snap.jobs || []) nextJobs.set(job.id, job);
         if (snap.settings) {
             state.settings = snap.settings;
             renderSettings();
         }
-        renderQueue();
+        const sig = queueSignature(nextJobs, nextPlaylists);
+        state.playlists = nextPlaylists;
+        state.jobs = nextJobs;
+        if (sig !== state.lastQueueSig || $("queue-list").children.length === 0) {
+            renderQueue();
+        }
     });
 
     es.addEventListener("job_updated", (e) => {
@@ -1611,6 +1892,9 @@ function setupEventListeners() {
     });
     $("container-select").addEventListener("change", saveFormatPrefs);
     $("audio-format-select").addEventListener("change", saveFormatPrefs);
+    $("resolution-select").addEventListener("change", renderPreDownloadClipTimeline);
+    $("clip-start").addEventListener("input", renderPreDownloadClipTimeline);
+    $("clip-end").addEventListener("input", renderPreDownloadClipTimeline);
 
     // Clip & Live drawers
     $("toggle-clip-btn").onclick = () => {
@@ -1622,6 +1906,7 @@ function setupEventListeners() {
             $("live-drawer").classList.add("hidden");
         }
         updateSubmitLabel();
+        renderPreDownloadClipTimeline();
     };
     $("toggle-live-btn").onclick = () => {
         const active = !$("toggle-live-btn").classList.contains("active");
@@ -1632,6 +1917,7 @@ function setupEventListeners() {
             $("clip-drawer").classList.add("hidden");
         }
         updateSubmitLabel();
+        renderPreDownloadClipTimeline();
     };
     document.querySelectorAll("[data-live-start]").forEach((btn) => {
         btn.onclick = () => {
@@ -1811,10 +2097,6 @@ function setupEventListeners() {
 
 async function boot() {
     setupEventListeners();
-    // On page load/reload: purge previous cancelled & downloaded items (and their partial files)
-    try {
-        await fetch("/api/session/cleanup-ephemeral", { method: "POST" });
-    } catch {}
     fetchCookies();
     connectSSE();
 }

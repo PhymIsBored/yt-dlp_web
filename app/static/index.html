@@ -149,17 +149,18 @@
                     <div class="drawer-row">
                         <label class="field-compact">
                             <span>Start</span>
-                            <input type="text" id="clip-start" placeholder="00:00" maxlength="16">
+                            <input type="text" id="clip-start" placeholder="00:00" maxlength="16" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
                         </label>
                         <label class="field-compact">
                             <span>End</span>
-                            <input type="text" id="clip-end" placeholder="End of video" maxlength="16">
+                            <input type="text" id="clip-end" placeholder="End of video" maxlength="16" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
                         </label>
                         <label class="checkbox-inline" title="Re-encodes cut boundaries for frame-exact precision (slower)">
                             <input type="checkbox" id="clip-exact">
                             <span>Exact cut (re-encode)</span>
                         </label>
                     </div>
+                    <div class="clip-preview-timeline hidden" id="clip-preview-timeline"></div>
                 </div>
 
                 <!-- Livestream Options Drawer -->

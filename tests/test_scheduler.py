@@ -313,3 +313,102 @@ out_dir = Path(out_arg).parent
     await qm._run_download_job(job)
     assert job.status == "ready", f"Expected ready after impersonate retry, got {job.status}: {job.error}"
     assert job.filename == "Reddit Clip [zv89].mp4"
+
+
+@pytest.mark.asyncio
+async def test_clip_download_progress_uses_clip_duration_and_scaled_estimate(test_config):
+    import os
+    import stat
+
+    # 1. FFmpegFD clip progress: 30s clip (01:00-01:30) of a 600s (10 min) video
+    # At time=00:00:15.00, progress should be 50% of the clip (NOT 2.5% of the full video!)
+    fake_yt = test_config.ytdlp_bin
+    fake_yt.write_text(
+        """#!/usr/bin/env python3
+import sys, time
+from pathlib import Path
+out_arg = sys.argv[sys.argv.index("-o") + 1]
+out_dir = Path(out_arg).parent
+print("YTDLP_META\\tLong Video\\tNA\\t600\\tFalse", flush=True)
+sys.stderr.write("frame=  450 fps=60 size=   5120KiB time=00:00:15.00 bitrate=2796.0kbits/s speed=2.0x\\r")
+sys.stderr.flush()
+time.sleep(0.35)
+sys.stderr.write("frame=  750 fps=60 size=   8192KiB time=00:00:24.00 bitrate=2796.0kbits/s speed=2.0x\\r")
+sys.stderr.flush()
+(out_dir / "Long Video [c1].mp4").write_bytes(b"C" * 1024)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_yt, stat.S_IRWXU)
+
+    store = SettingsStore(test_config.settings_file, "nightly")
+    ytdlp = YtdlpManager(test_config, store)
+    cookies = CookieManager(test_config.cookies_dir, test_config.session_cookies_dir)
+    qm = QueueManager(test_config, ytdlp, cookies)
+
+    sid = str(uuid.uuid4())
+    sub = qm.subscribe(sid)
+    job = DownloadJob(
+        id="clip-ff",
+        session_id=sid,
+        url="https://example.com/long",
+        site_key="example.com",
+        clip_start=60.0,
+        clip_end=90.0,
+        duration=600.0,
+    )
+    qm._jobs[job.id] = job
+    job.status = "starting"
+    await qm._run_download_job(job)
+
+    events = []
+    while not sub.empty():
+        events.append(sub.get_nowait()["data"])
+    dl_events = [e for e in events if e["status"] == "downloading"]
+    assert len(dl_events) >= 2, events
+    assert dl_events[0]["progress"] == 50.0
+    assert dl_events[-1]["progress"] == 80.0
+    # Estimated clip total at 80% for 8 MiB is ~10 MiB; full video estimate ~200 MiB (20x clip)
+    assert 9_000_000 <= dl_events[-1]["total_bytes"] <= 11_500_000
+    assert dl_events[-1]["full_video_bytes"] > dl_events[-1]["total_bytes"] * 10
+    assert job.status == "ready"
+
+    # 2. Native YTDLP_PROG clip: yt-dlp reports full-file 400 MB total while downloading a 60s clip (10%) of 600s video
+    fake_yt.write_text(
+        """#!/usr/bin/env python3
+import sys, time
+from pathlib import Path
+out_arg = sys.argv[sys.argv.index("-o") + 1]
+out_dir = Path(out_arg).parent
+print("YTDLP_META\\tLong DASH\\tNA\\t600\\tFalse", flush=True)
+print("YTDLP_PROG\\tdownloading\\t20000000\\t400000000\\tNA\\t5000000\\t76\\tNA\\tNA\\t4", flush=True)
+time.sleep(0.3)
+(out_dir / "Long DASH [c2].mp4").write_bytes(b"D" * 1024)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_yt, stat.S_IRWXU)
+
+    job2 = DownloadJob(
+        id="clip-prog",
+        session_id=sid,
+        url="https://example.com/long-dash",
+        site_key="example.com",
+        clip_start=0.0,
+        clip_end=60.0,
+        duration=600.0,
+    )
+    qm._jobs[job2.id] = job2
+    job2.status = "starting"
+    await qm._run_download_job(job2)
+
+    events2 = []
+    while not sub.empty():
+        events2.append(sub.get_nowait()["data"])
+    dl2 = [e for e in events2 if e["status"] == "downloading"]
+    assert dl2, events2
+    # Scaled total = 400MB * (60/600) = 40MB; 20MB / 40MB = 50%
+    assert dl2[-1]["total_bytes"] == 40_000_000
+    assert dl2[-1]["full_video_bytes"] == 400_000_000
+    assert dl2[-1]["progress"] == 50.0
+    assert job2.status == "ready"

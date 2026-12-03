@@ -102,6 +102,7 @@ class DownloadJob:
     progress: float | None = None
     downloaded_bytes: int = 0
     total_bytes: int | None = None
+    full_video_bytes: int | None = None
     speed: float | None = None
     eta: float | None = None
     elapsed_recording: float | None = None
@@ -171,6 +172,7 @@ class DownloadJob:
             "progress": self.progress,
             "downloaded_bytes": self.downloaded_bytes,
             "total_bytes": self.total_bytes,
+            "full_video_bytes": self.full_video_bytes,
             "speed": self.speed,
             "eta": self.eta,
             "elapsed_recording": self.elapsed_recording,
