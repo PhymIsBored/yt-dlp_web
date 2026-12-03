@@ -1689,18 +1689,21 @@ function setupEventListeners() {
     });
 
     // Cookie export guide tabs & CLI copy button
+    function activateGuideTab(target) {
+        document.querySelectorAll("[data-guide-tab]").forEach((t) => {
+            const active = t.dataset.guideTab === target;
+            t.classList.toggle("active", active);
+            t.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        document.querySelectorAll("[data-guide-panel]").forEach((panel) => {
+            panel.classList.toggle("hidden", panel.dataset.guidePanel !== target);
+        });
+    }
     document.querySelectorAll("[data-guide-tab]").forEach((tab) => {
-        tab.onclick = () => {
-            const target = tab.dataset.guideTab;
-            document.querySelectorAll("[data-guide-tab]").forEach((t) => {
-                const active = t.dataset.guideTab === target;
-                t.classList.toggle("active", active);
-                t.setAttribute("aria-selected", active ? "true" : "false");
-            });
-            document.querySelectorAll("[data-guide-panel]").forEach((panel) => {
-                panel.classList.toggle("hidden", panel.dataset.guidePanel !== target);
-            });
-        };
+        tab.onclick = () => activateGuideTab(tab.dataset.guideTab);
+    });
+    document.querySelectorAll("[data-jump-guide-tab]").forEach((btn) => {
+        btn.onclick = () => activateGuideTab(btn.dataset.jumpGuideTab);
     });
     const copyCliBtn = $("copy-cli-cookie-btn");
     if (copyCliBtn) {

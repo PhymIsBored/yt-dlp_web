@@ -1476,22 +1476,86 @@ html, body {
 .guide-addons {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
 }
 
-.guide-addon-row {
+.guide-addon-card {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 8px 10px;
-    border-radius: 6px;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
     background: var(--surface);
     border: 1px solid var(--border);
-    font-size: 12.5px;
 }
 
-.guide-addon-row strong {
+.browser-logo {
+    flex-shrink: 0;
+    width: 32px;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 1px;
+}
+
+.addon-card-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.addon-browser-name {
+    font-weight: 600;
+    font-size: 13px;
     color: var(--text);
+}
+
+.addon-choice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 12.5px;
+    line-height: 1.4;
+}
+
+.choice-tag {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    flex-shrink: 0;
+}
+
+.choice-primary {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.choice-backup {
+    background: var(--surface-hover);
+    color: var(--text-subtle);
+}
+
+.guide-link {
+    color: var(--accent);
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.guide-link:hover {
+    text-decoration: underline;
+}
+
+.addon-meta {
+    color: var(--text-subtle);
+    font-size: 12px;
 }
 
 .guide-code-wrap {
