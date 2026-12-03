@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import compileall
 import hashlib
+import importlib.util
 import logging
 import os
 import shutil
@@ -19,6 +20,24 @@ from croniter import croniter
 from app.config import AppConfig, Channel, SettingsStore
 
 logger = logging.getLogger(__name__)
+
+IMPERSONATE_FALLBACK_TARGET = "chrome,firefox"
+
+
+def should_retry_with_impersonate(error_text: str) -> bool:
+    """Return True if a yt-dlp failure looks like a TLS/bot 403 block that browser impersonation can bypass."""
+    lower = (error_text or "").lower()
+    return any(
+        marker in lower
+        for marker in (
+            "http error 403",
+            "403: forbidden",
+            "403: blocked",
+            "impersonat",
+            "cloudflare",
+            "unable to access the reddit api",
+        )
+    )
 
 
 class YtdlpManager:
@@ -40,6 +59,7 @@ class YtdlpManager:
         self._next_update_at: float | None = None
         self._fallback_binary: Path | None = None
         self._unpacked_dir: Path | None = None
+        self._impersonate_supported: bool | None = None
 
     @staticmethod
     def _validate_cron(expr: str) -> str:
@@ -99,8 +119,20 @@ class YtdlpManager:
     async def _prepare_unpacked(self, zip_path: Path) -> None:
         unpacked = await asyncio.to_thread(self._prepare_unpacked_sync, zip_path)
         self._unpacked_dir = unpacked
+        self._impersonate_supported = None
         if unpacked:
             logger.info("Precompiled yt-dlp ready at %s", unpacked.name)
+
+    def has_impersonate_support(self) -> bool:
+        """Return True if curl_cffi is available to our yt-dlp Python subprocess."""
+        if self._impersonate_supported is None:
+            cmd = self.command_prefix()
+            self._impersonate_supported = bool(
+                cmd
+                and cmd[0] == sys.executable
+                and importlib.util.find_spec("curl_cffi") is not None
+            )
+        return self._impersonate_supported
 
     def command_prefix(self) -> list[str]:
         """Return argv prefix to execute yt-dlp fast (prefers precompiled unpacked dir over zipimport)."""

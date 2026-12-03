@@ -335,8 +335,16 @@
 
                     <div class="dropzone" id="cookie-dropzone">
                         <input type="file" id="cookie-file-input" accept=".txt,text/plain" multiple hidden>
-                        <p><strong>Drop Netscape <code>.txt</code> cookie files here</strong> or <button type="button" class="link-btn" id="cookie-browse-btn">browse</button></p>
-                        <span class="dropzone-hint">Supports multiple per-site files (e.g. youtube.txt, instagram.txt)</span>
+                        <p><strong>Drop Netscape <code>.txt</code> cookie files here</strong>, <button type="button" class="link-btn" id="cookie-browse-btn">browse</button>, or <button type="button" class="link-btn" id="cookie-paste-toggle-btn">paste text</button></p>
+                        <span class="dropzone-hint">Supports multiple per-site files (e.g. youtube.txt, reddit.txt) &middot; paste works directly with Cookie-Editor &amp; cookies.txt Copy</span>
+                    </div>
+                    <div class="cookie-paste-box hidden" id="cookie-paste-box">
+                        <input type="text" id="cookie-paste-name" class="cookie-paste-name" placeholder="Filename (optional — auto-detected from site, e.g. reddit.txt)" autocomplete="off">
+                        <textarea id="cookie-paste-input" class="cookie-paste-textarea" rows="5" spellcheck="false" placeholder="Paste Netscape cookies.txt text here (from Cookie-Editor Export → Netscape or cookies.txt → Copy)…"></textarea>
+                        <div class="cookie-paste-actions">
+                            <button type="button" class="btn btn-primary btn-sm" id="cookie-paste-save-btn">Save Cookies</button>
+                            <button type="button" class="btn btn-secondary btn-sm" id="cookie-paste-cancel-btn">Cancel</button>
+                        </div>
                     </div>
                     <div class="form-error hidden" id="cookie-error"></div>
                     <div class="cookie-list" id="private-cookie-list"></div>
@@ -383,7 +391,7 @@
                                         <div class="addon-choice">
                                             <span class="choice-tag choice-backup">Backup</span>
                                             <a class="guide-link" href="https://chromewebstore.google.com/detail/cookie-editor/hlkenndednhfkekhgcdicdfddnkalmdm" target="_blank" rel="noopener noreferrer">Cookie-Editor</a>
-                                            <span class="addon-meta">by Moustachauve &middot; GPLv3 &middot; Export &rarr; Netscape</span>
+                                            <span class="addon-meta">by Moustachauve &middot; GPLv3 &middot; Export &rarr; Netscape (copies to clipboard; use <em>paste text</em> above)</span>
                                         </div>
                                     </div>
                                 </div>
@@ -398,7 +406,7 @@
                                         <div class="addon-choice">
                                             <span class="choice-tag choice-primary">Primary</span>
                                             <a class="guide-link" href="https://addons.mozilla.org/firefox/addon/cookies-txt/" target="_blank" rel="noopener noreferrer">cookies.txt</a>
-                                            <span class="addon-meta">by Lennon Hill &middot; GPLv3 &middot; supports Containers</span>
+                                            <span class="addon-meta">by Lennon Hill &middot; GPLv3 &middot; supports Containers (Download or Copy)</span>
                                         </div>
                                         <div class="addon-choice">
                                             <span class="choice-tag choice-backup">Backup</span>
@@ -418,12 +426,12 @@
                                         <div class="addon-choice">
                                             <span class="choice-tag choice-primary">Primary</span>
                                             <a class="guide-link" href="https://apps.apple.com/app/id6446215341" target="_blank" rel="noopener noreferrer">Cookie-Editor</a>
-                                            <span class="addon-meta">by Moustachauve &middot; GPLv3 &middot; free on App Store &middot; Export &rarr; Netscape</span>
+                                            <span class="addon-meta">by Moustachauve &middot; GPLv3 &middot; free on App Store &middot; Export &rarr; Netscape (copies to clipboard; use <em>paste text</em> above)</span>
                                         </div>
                                         <div class="addon-choice">
                                             <span class="choice-tag choice-backup">Backup</span>
                                             <button type="button" class="link-btn" data-jump-guide-tab="cli">yt-dlp CLI</button>
-                                            <span class="addon-meta">direct extraction via <code>--cookies-from-browser safari</code></span>
+                                            <span class="addon-meta">direct extraction via <code>--cookies-from-browser safari</code> (macOS Full Disk Access required)</span>
                                         </div>
                                     </div>
                                 </div>
@@ -434,11 +442,11 @@
                             </div>
 
                             <ol class="guide-steps">
-                                <li>Log into the target site in your browser.</li>
-                                <li><strong>For YouTube (prevents session rotation):</strong> Open a fresh <em>Private / Incognito</em> window, sign in, and visit <code>youtube.com/robots.txt</code>.</li>
-                                <li>Open the extension and export cookies for the <strong>current site</strong> in <strong>Netscape format</strong> (<code>.txt</code>).</li>
+                                <li>Log into the target site in your browser (e.g. <code>youtube.com</code>, <code>reddit.com</code>).</li>
+                                <li><strong>For YouTube (prevents session rotation):</strong> First enable the extension for Private windows (<em>Allow in Incognito</em> in Chrome / <em>Run in Private Windows</em> in Firefox), open a fresh Private window, sign in, and visit <code>youtube.com/robots.txt</code>.</li>
+                                <li>Open the extension and export cookies for the <strong>current site</strong> in <strong>Netscape format</strong> (if you use Firefox Multi-Account Containers with <em>cookies.txt</em>, choose <strong>Current Container and Site</strong>). Rename generic <code>cookies.txt</code> downloads per site (e.g. <code>reddit.txt</code>) so adding another site won't overwrite the first.</li>
                                 <li>If you used a Private window for YouTube, close that window right away so YouTube doesn't rotate your exported cookies.</li>
-                                <li>Upload the <code>.txt</code> file above (private to your browser session).</li>
+                                <li>Upload the <code>.txt</code> file above &mdash; or if your extension copied to your clipboard (<em>Cookie-Editor</em> or <em>cookies.txt &rarr; Copy</em>), click <strong>paste text</strong> above.</li>
                             </ol>
                         </div>
 
@@ -452,12 +460,12 @@
                                 <button type="button" class="btn btn-secondary btn-sm" id="copy-cli-cookie-btn">Copy</button>
                             </div>
                             <div class="guide-callout guide-callout-warn">
-                                <strong>Privacy note:</strong> This dumps <em>all</em> cookies from that browser profile (not just one site) and may exceed the 2 MB upload limit on heavily used profiles. Use a clean profile or filter to one site first (e.g. <code>grep -E '^(# Netscape|(#HttpOnly_)?\.?(youtube|google)\.com\b)' cookies.txt &gt; youtube.txt</code>).
+                                <strong>Privacy note:</strong> This dumps <em>all</em> cookies from that browser profile (not just one site) and may exceed the 2 MB upload limit on heavily used profiles. Use a clean profile or filter to one site first (e.g. <code>grep -E '^(# Netscape|(#HttpOnly_)?([^[:space:]]*\.)?(youtube|google)\.com[[:space:]])' cookies.txt &gt; youtube.txt</code>).
                             </div>
                             <ul class="guide-bullets">
                                 <li>Replace <code>firefox</code> with <code>chrome</code>, <code>brave</code>, <code>edge</code>, <code>chromium</code>, <code>safari</code>, <code>vivaldi</code>, or <code>opera</code>.</li>
                                 <li>Ignore the <em>"You must provide at least one URL"</em> message — <code>yt-dlp</code> still writes <code>cookies.txt</code> cleanly with zero network traffic.</li>
-                                <li><strong>Heads up:</strong> On Windows, recent Chromium browsers (Chrome/Edge v127+) use App-Bound Encryption which can block CLI cookie reading—use <strong>Firefox</strong> or a browser extension instead. On Linux Flatpak/Snap browsers, pass <code>firefox:/path/to/profile</code> if needed.</li>
+                                <li><strong>Heads up:</strong> On Windows, close Firefox first if you hit a database lock, and note recent Chromium browsers (Chrome/Edge v127+) use App-Bound Encryption which can block CLI cookie reading &mdash; use <strong>Firefox</strong> or a browser extension instead. On macOS, <strong>Safari</strong> requires granting your terminal <em>Full Disk Access</em>. On Linux Flatpak/Snap browsers, pass <code>firefox:/path/to/profile</code> if needed.</li>
                             </ul>
                         </div>
 

@@ -29,7 +29,12 @@ SITE_ALIASES: dict[str, str] = {
     "m.tiktok.com": "tiktok.com",
     "m.soundcloud.com": "soundcloud.com",
     "redd.it": "reddit.com",
+    "v.redd.it": "reddit.com",
+    "i.redd.it": "reddit.com",
+    "redditmedia.com": "reddit.com",
     "old.reddit.com": "reddit.com",
+    "sh.reddit.com": "reddit.com",
+    "new.reddit.com": "reddit.com",
 }
 
 TIMESTAMP_RE = re.compile(
@@ -232,6 +237,8 @@ def normalize_site_key(url: str) -> str:
     parts = host.split(".")
     if len(parts) >= 3:
         two_part = ".".join(parts[-2:])
+        if two_part in SITE_ALIASES:
+            return SITE_ALIASES[two_part]
         if two_part in {"youtube.com", "vimeo.com", "twitch.tv", "tiktok.com", "soundcloud.com", "reddit.com"}:
             return two_part
         # Handle common 2-level ccTLDs like co.uk / com.au

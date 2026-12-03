@@ -260,3 +260,54 @@ sys.stderr.flush()
     assert ff_dl[-1]["progress"] == 50.0
     assert ff_dl[-1]["downloaded_bytes"] == 20480 * 1024
     assert job2.status == "ready"
+
+
+@pytest.mark.asyncio
+async def test_download_retries_with_impersonate_on_403(test_config):
+    import os
+    import stat
+
+    from app.ytdlp_manager import should_retry_with_impersonate
+
+    assert should_retry_with_impersonate("ERROR: [generic] xyz: HTTP Error 403: Blocked") is True
+    assert should_retry_with_impersonate("ERROR: [Reddit] abc: Your IP address is unable to access the Reddit API") is True
+    assert should_retry_with_impersonate("ERROR: Video unavailable") is False
+
+    # Fake yt-dlp that returns 403 unless --impersonate is passed (and checks --cookies is still passed)
+    fake_yt = test_config.ytdlp_bin
+    fake_yt.write_text(
+        """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+if "--impersonate" not in sys.argv:
+    sys.stderr.write("ERROR: [generic] zv89: Unable to download webpage: HTTP Error 403: Blocked\\n")
+    sys.exit(1)
+assert "--cookies" in sys.argv, f"Expected --cookies in {sys.argv}"
+out_arg = sys.argv[sys.argv.index("-o") + 1]
+out_dir = Path(out_arg).parent
+(out_dir / "Reddit Clip [zv89].mp4").write_bytes(b"R" * 512)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_yt, stat.S_IRWXU)
+
+    store = SettingsStore(test_config.settings_file, "nightly")
+    ytdlp = YtdlpManager(test_config, store)
+    # Force impersonate support True for this unit test regardless of optional curl_cffi
+    ytdlp._impersonate_supported = True
+    cookies = CookieManager(test_config.cookies_dir, test_config.session_cookies_dir)
+    qm = QueueManager(test_config, ytdlp, cookies)
+
+    sid = str(uuid.uuid4())
+    cookies.save_private_cookie(
+        sid,
+        "cookies.txt",
+        b"# Netscape HTTP Cookie File\n.reddit.com\tTRUE\t/\tTRUE\t0\treddit_session\ttok\n",
+    )
+    job = DownloadJob(id="rd-403", session_id=sid, url="https://v.redd.it/zv89", site_key="reddit.com")
+    qm._jobs[job.id] = job
+    job.status = "starting"
+
+    await qm._run_download_job(job)
+    assert job.status == "ready", f"Expected ready after impersonate retry, got {job.status}: {job.error}"
+    assert job.filename == "Reddit Clip [zv89].mp4"

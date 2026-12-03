@@ -106,3 +106,49 @@ def test_stale_session_cleanup(tmp_path: Path):
     assert removed == 1
     assert not old_dir.exists()
     assert (tmp_path / "sessions" / sid_fresh).is_dir()
+
+
+def test_parse_netscape_edge_cases_match_ytdlp():
+    raw = (
+        "# Netscape HTTP Cookie File\n"
+        ".reddit.com\tTRUE\t/\tTRUE\t0\tempty_val\t\n"
+        "#HttpOnly_.reddit.com\tTRUE\t/\tTRUE\t\tsession_empty_exp\tabc123\n"
+        ".reddit.com\tTRUE\t/\tTRUE\t1999999999.75\tfloat_exp\tval1\n"
+        ".reddit.com\tTRUE\t/\tTRUE\t-1\tneg_exp\tval2\n"
+        ".reddit.com\ttrue\t/\tfalse\t1999999999\tlower_bools\tval3\n"
+        ".reddit.com\tTRUE\t/\tTRUE\t1999999999\ttoo_many\ta\tb\n"
+    )
+    entries = parse_netscape_cookies(raw)
+    by_name = {e.name: e for e in entries}
+    assert set(by_name.keys()) == {"empty_val", "session_empty_exp", "float_exp", "neg_exp", "lower_bools"}
+    assert by_name["empty_val"].raw_line == ".reddit.com\tTRUE\t/\tTRUE\t0\tempty_val\t"
+    assert by_name["session_empty_exp"].raw_line == "#HttpOnly_.reddit.com\tTRUE\t/\tTRUE\t\tsession_empty_exp\tabc123"
+    assert by_name["float_exp"].raw_line == ".reddit.com\tTRUE\t/\tTRUE\t1999999999.75\tfloat_exp\tval1"
+    assert by_name["neg_exp"].raw_line == ".reddit.com\tTRUE\t/\tTRUE\t0\tneg_exp\tval2"
+    assert by_name["lower_bools"].raw_line == ".reddit.com\tTRUE\t/\tFALSE\t1999999999\tlower_bools\tval3"
+
+
+def test_reddit_and_x_alias_cookie_matching(tmp_path: Path):
+    mgr = CookieManager(tmp_path / "shared", tmp_path / "sessions")
+    sid = str(uuid.uuid4())
+
+    # Default filename "cookies.txt" from Firefox cookies.txt extension
+    reddit_cookies = (
+        "# Netscape HTTP Cookie File\n"
+        ".reddit.com\tTRUE\t/\tTRUE\t0\treddit_session\tsecret_tok\n"
+        ".x.com\tTRUE\t/\tTRUE\t1999999999\tauth_token\tx_tok\n"
+    )
+    mgr.save_private_cookie(sid, "cookies.txt", reddit_cookies.encode("utf-8"))
+
+    for url in (
+        "https://www.reddit.com/r/videos/comments/abc/title/",
+        "https://old.reddit.com/r/videos/comments/abc/title/",
+        "https://v.redd.it/zv89llsvexdz",
+        "https://redd.it/abc",
+        "https://www.redditmedia.com/r/test/comments/abc/",
+        "https://twitter.com/user/status/123",
+        "https://x.com/user/status/123",
+    ):
+        out = mgr.build_job_cookie_file(sid, url, tmp_path / "out")
+        assert out is not None, f"Expected cookies to match {url}"
+        assert "reddit_session" in out.read_text(encoding="utf-8")

@@ -1265,7 +1265,7 @@ async function fetchCookies() {
 }
 
 async function uploadCookieFiles(fileList) {
-    if (!fileList || fileList.length === 0) return;
+    if (!fileList || fileList.length === 0) return false;
     $("cookie-error").classList.add("hidden");
     const fd = new FormData();
     for (const file of fileList) {
@@ -1280,10 +1280,32 @@ async function uploadCookieFiles(fileList) {
         state.cookies = data.cookies;
         renderCookies();
         showToast(`Uploaded ${data.uploaded.length} cookie file${data.uploaded.length === 1 ? "" : "s"}`);
+        return true;
     } catch (err) {
         $("cookie-error").textContent = err.message;
         $("cookie-error").classList.remove("hidden");
+        return false;
     }
+}
+
+function inferCookieFilename(rawText) {
+    for (const rawLine of rawText.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const isHttpOnly = line.startsWith("#HttpOnly_");
+        if (line.startsWith("#") && !isHttpOnly) continue;
+        const effective = isHttpOnly ? line.slice("#HttpOnly_".length) : line;
+        const parts = effective.split("\t");
+        if (parts.length !== 7) continue;
+        let dom = parts[0].trim().toLowerCase().replace(/^\.+/, "");
+        if (dom.startsWith("www.")) dom = dom.slice(4);
+        if (dom) {
+            const labels = dom.split(".");
+            const base = labels.length >= 2 ? labels.slice(-2).join(".") : dom;
+            return `${base}.txt`;
+        }
+    }
+    return "pasted_cookies.txt";
 }
 
 // ── SSE Connection ────────────────────────────────────────────────────────
@@ -1687,6 +1709,53 @@ function setupEventListeners() {
         dz.classList.remove("dragover");
         uploadCookieFiles(e.dataTransfer.files);
     });
+
+    // Paste Netscape cookies directly (for Cookie-Editor & cookies.txt Copy)
+    const pasteBox = $("cookie-paste-box");
+    const pasteName = $("cookie-paste-name");
+    const pasteInput = $("cookie-paste-input");
+    const pasteToggleBtn = $("cookie-paste-toggle-btn");
+    const pasteSaveBtn = $("cookie-paste-save-btn");
+    const pasteCancelBtn = $("cookie-paste-cancel-btn");
+    if (pasteToggleBtn && pasteBox) {
+        pasteToggleBtn.onclick = () => {
+            const willShow = pasteBox.classList.contains("hidden");
+            pasteBox.classList.toggle("hidden", !willShow);
+            $("cookie-error").classList.add("hidden");
+            if (willShow) pasteInput.focus();
+        };
+    }
+    if (pasteCancelBtn && pasteBox) {
+        pasteCancelBtn.onclick = () => {
+            pasteBox.classList.add("hidden");
+            pasteInput.value = "";
+            pasteName.value = "";
+            $("cookie-error").classList.add("hidden");
+        };
+    }
+    if (pasteSaveBtn && pasteBox) {
+        pasteSaveBtn.onclick = async () => {
+            const raw = pasteInput.value;
+            if (!raw.trim()) {
+                $("cookie-error").textContent = "Please paste Netscape cookies.txt content first.";
+                $("cookie-error").classList.remove("hidden");
+                return;
+            }
+            let filename = pasteName.value.trim();
+            if (!filename) {
+                filename = inferCookieFilename(raw);
+            } else if (!filename.toLowerCase().endsWith(".txt")) {
+                filename += ".txt";
+            }
+            const file = new File([raw], filename, { type: "text/plain" });
+            const ok = await uploadCookieFiles([file]);
+            if (ok) {
+                pasteInput.value = "";
+                pasteName.value = "";
+                pasteBox.classList.add("hidden");
+            }
+        };
+    }
 
     // Cookie export guide tabs & CLI copy button
     function activateGuideTab(target) {

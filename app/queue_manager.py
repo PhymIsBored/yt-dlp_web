@@ -24,7 +24,7 @@ from app.cookies import CookieManager
 from app.models import ClipJobRequest, CreateDownloadRequest, DownloadJob, PlaylistGroup
 from app.probe import ProbeInfoCache
 from app.transcoder import PresetName, run_hevc_transcode, run_local_clip
-from app.ytdlp_manager import YtdlpManager
+from app.ytdlp_manager import IMPERSONATE_FALLBACK_TARGET, YtdlpManager, should_retry_with_impersonate
 
 logger = logging.getLogger(__name__)
 
@@ -548,6 +548,7 @@ class QueueManager:
         directory: Path,
         cookie_path: Path | None,
         info_json_path: Path | None = None,
+        impersonate: str | None = None,
     ) -> list[str]:
         cmd = [
             *self._ytdlp.command_prefix(),
@@ -570,6 +571,9 @@ class QueueManager:
             "-o",
             str(directory / "%(title).150B [%(id)s].%(ext)s"),
         ]
+
+        if impersonate:
+            cmd.extend(["--impersonate", impersonate])
 
         if cookie_path:
             cmd.extend(["--cookies", str(cookie_path)])
@@ -982,11 +986,12 @@ class QueueManager:
 
             cmd = self.build_ytdlp_command(job, directory, cookie_path, info_json_path=info_json_path)
             logger.info(
-                "Starting yt-dlp job %s (%s, site=%s, cached_probe=%s)",
+                "Starting yt-dlp job %s (%s, site=%s, cached_probe=%s, cookies=%s)",
                 job.id,
                 job.mode,
                 job.site_key,
                 used_cached_info,
+                cookie_path is not None,
             )
 
             rc = await _exec_ytdlp(cmd)
@@ -1004,6 +1009,27 @@ class QueueManager:
                 stderr_lines.clear()
                 fallback_cmd = self.build_ytdlp_command(job, directory, cookie_path, info_json_path=None)
                 rc = await _exec_ytdlp(fallback_cmd)
+
+            # Retry once with curl_cffi browser TLS impersonation on HTTP 403 / Cloudflare / Reddit API blocks
+            if (
+                rc != 0
+                and job.id not in self._cancel_requested
+                and job.id not in self._stop_save_requested
+                and self._ytdlp.has_impersonate_support()
+                and should_retry_with_impersonate("\n".join(stderr_lines))
+            ):
+                logger.info("Job %s hit bot/403 block (rc=%s); retrying with browser impersonation", job.id, rc)
+                if self._probe_cache is not None:
+                    self._probe_cache.evict(job.session_id, job.url)
+                stderr_lines.clear()
+                impersonate_cmd = self.build_ytdlp_command(
+                    job,
+                    directory,
+                    cookie_path,
+                    info_json_path=None,
+                    impersonate=IMPERSONATE_FALLBACK_TARGET,
+                )
+                rc = await _exec_ytdlp(impersonate_cmd)
 
             self._cancel_live_timer(job.id)
 

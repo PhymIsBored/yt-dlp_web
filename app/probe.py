@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 from app.config import is_valid_http_url, normalize_site_key
 from app.cookies import CookieManager
-from app.ytdlp_manager import YtdlpManager
+from app.ytdlp_manager import IMPERSONATE_FALLBACK_TARGET, YtdlpManager, should_retry_with_impersonate
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +234,7 @@ async def _run_ytdlp_json(
     cookie_path: Path | None,
     flat_playlist: bool,
     no_playlist: bool,
+    impersonate: str | None = None,
 ) -> dict:
     cmd = [
         *ytdlp.command_prefix(),
@@ -246,6 +247,8 @@ async def _run_ytdlp_json(
         cmd.append("--flat-playlist")
     if no_playlist:
         cmd.append("--no-playlist")
+    if impersonate:
+        cmd.extend(["--impersonate", impersonate])
     if cookie_path:
         cmd.extend(["--cookies", str(cookie_path)])
     cmd.append(url)
@@ -274,6 +277,20 @@ async def _run_ytdlp_json(
 
     if not stdout:
         err_line = stderr.splitlines()[-1] if stderr else f"yt-dlp probe failed (exit {proc.returncode})"
+        if (
+            impersonate is None
+            and ytdlp.has_impersonate_support()
+            and should_retry_with_impersonate(stderr or err_line)
+        ):
+            logger.info("Probe hit bot/403 block for %s; retrying with browser impersonation", url)
+            return await _run_ytdlp_json(
+                ytdlp,
+                url,
+                cookie_path,
+                flat_playlist=flat_playlist,
+                no_playlist=no_playlist,
+                impersonate=IMPERSONATE_FALLBACK_TARGET,
+            )
         raise RuntimeError(err_line)
 
     # --dump-single-json should emit one JSON object; handle any extra lines defensively
@@ -282,7 +299,22 @@ async def _run_ytdlp_json(
         if line.startswith("{"):
             return json.loads(line)
 
-    raise RuntimeError(stderr.splitlines()[-1] if stderr else "Could not parse probe response from yt-dlp.")
+    err_line = stderr.splitlines()[-1] if stderr else "Could not parse probe response from yt-dlp."
+    if (
+        impersonate is None
+        and ytdlp.has_impersonate_support()
+        and should_retry_with_impersonate(stderr or err_line)
+    ):
+        logger.info("Probe hit bot/403 block for %s; retrying with browser impersonation", url)
+        return await _run_ytdlp_json(
+            ytdlp,
+            url,
+            cookie_path,
+            flat_playlist=flat_playlist,
+            no_playlist=no_playlist,
+            impersonate=IMPERSONATE_FALLBACK_TARGET,
+        )
+    raise RuntimeError(err_line)
 
 
 async def probe_url(

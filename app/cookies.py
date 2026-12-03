@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 MAX_COOKIE_FILE_BYTES = 2 * 1024 * 1024  # 2 MB
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+EXPIRES_RE = re.compile(r"^(?:|-1|[0-9]+(?:\.[0-9]+)?)$")
 
 
 @dataclass
@@ -52,18 +53,18 @@ class CookieFileInfo:
 
 
 def parse_netscape_cookies(content: str) -> list[ParsedCookie]:
-    """Parse valid Netscape cookies.txt entries (preserving #HttpOnly_ prefix)."""
+    """Parse valid Netscape cookies.txt entries (matching yt-dlp's YoutubeDLCookieJar)."""
     entries: list[ParsedCookie] = []
     for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line:
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
             continue
         is_httponly = line.startswith("#HttpOnly_")
-        if line.startswith("#") and not is_httponly:
+        if line.lstrip().startswith("#") and not is_httponly:
             continue
         effective = line[len("#HttpOnly_") :] if is_httponly else line
         parts = effective.split("\t")
-        if len(parts) < 7:
+        if len(parts) != 7:
             continue
         domain = parts[0].strip().lower()
         include_subdomains = parts[1].strip().upper()
@@ -73,9 +74,14 @@ def parse_netscape_cookies(content: str) -> list[ParsedCookie]:
         name = parts[5].strip()
         if not domain or include_subdomains not in {"TRUE", "FALSE"} or secure not in {"TRUE", "FALSE"}:
             continue
-        if not expires.isdigit() and expires != "-1":
+        if not EXPIRES_RE.fullmatch(expires):
             continue
-        entries.append(ParsedCookie(raw_line=line, domain=domain, path=path, name=name))
+        # Canonicalize fields yt-dlp's MozillaCookieJar is strict about (TRUE/FALSE case, -1 session expiry)
+        if expires == "-1":
+            expires = "0"
+        canonical_parts = [parts[0].strip(), include_subdomains, path, secure, expires, parts[5], parts[6]]
+        canonical_line = ("#HttpOnly_" if is_httponly else "") + "\t".join(canonical_parts)
+        entries.append(ParsedCookie(raw_line=canonical_line, domain=domain, path=path, name=name))
     return entries
 
 
@@ -100,6 +106,8 @@ def _domain_matches_host(cookie_domain: str, target_host: str, target_site_key: 
     if th == cd or th.endswith("." + cd) or cd == target_site_key or cd.endswith("." + target_site_key):
         return True
     if target_site_key.endswith("." + cd):
+        return True
+    if target_site_key != "unknown" and normalize_site_key(f"https://{cd}") == target_site_key:
         return True
     return False
 
