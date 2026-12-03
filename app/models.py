@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+MediaMode = Literal["video", "audio"]
+VideoContainer = Literal["mp4", "webm", "best"]
+AudioFormat = Literal["mp3", "m4a", "opus"]
+TranscodePreset = Literal["none", "balanced", "compact"]
+JobStatus = Literal[
+    "queued",
+    "starting",
+    "downloading",
+    "recording",
+    "processing",
+    "transcoding",
+    "ready",
+    "downloaded",
+    "cancelled",
+    "failed",
+]
+
+
+class ProbeRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=4096)
+    force_single: bool = False
+
+
+class CreateDownloadRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=4096)
+    mode: MediaMode = "video"
+    resolution: str = "best"  # "best" or numeric height like "1080", "720"
+    video_container: VideoContainer = "mp4"
+    audio_format: AudioFormat = "opus"
+    transcode_preset: TranscodePreset = "none"
+    # Optional clip / partial download
+    clip_start: str | None = None
+    clip_end: str | None = None
+    exact_cut: bool = False
+    # Livestream options
+    is_live: bool = False
+    live_from_start: bool = False
+    max_duration_seconds: int | None = Field(default=None, ge=10, le=86400)
+    # Playlist options
+    download_playlist: bool = False
+    playlist_title: str | None = None
+    playlist_entries: list[dict] | None = None  # optional [{url, title, thumbnail, duration, index}]
+    # Optional pre-probed metadata to show immediately in queue
+    title: str | None = None
+    thumbnail: str | None = None
+    duration: float | None = None
+
+
+class TranscodeRequest(BaseModel):
+    preset: Literal["balanced", "compact"]
+
+
+class UpdateSettingsRequest(BaseModel):
+    ytdlp_channel: Literal["stable", "nightly"]
+
+
+class CookieToggleRequest(BaseModel):
+    enabled: bool
+
+
+@dataclass
+class DownloadJob:
+    id: str
+    session_id: str
+    url: str
+    site_key: str
+    mode: MediaMode = "video"
+    resolution: str = "best"
+    video_container: VideoContainer = "mp4"
+    audio_format: AudioFormat = "opus"
+    transcode_preset: TranscodePreset = "none"
+    clip_start: float | None = None
+    clip_end: float | None = None
+    exact_cut: bool = False
+    is_live: bool = False
+    live_from_start: bool = False
+    max_duration_seconds: int | None = None
+    playlist_group_id: str | None = None
+    playlist_title: str | None = None
+    playlist_index: int | None = None
+
+    status: JobStatus = "queued"
+    title: str | None = None
+    thumbnail: str | None = None
+    duration: float | None = None
+    progress: float | None = None
+    downloaded_bytes: int = 0
+    total_bytes: int | None = None
+    speed: float | None = None
+    eta: float | None = None
+    elapsed_recording: float | None = None
+
+    filename: str | None = None
+    final_size: int | None = None
+    original_size: int | None = None
+    transcoded_preset: str | None = None
+    transcode_speed: str | None = None
+    transcode_requested_post: bool = False
+
+    resumable: bool = False
+    error: str | None = None
+    error_details: str | None = None
+
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    completed_at: float | None = None
+    active_transfers: int = 0
+
+    def format_label(self) -> str:
+        if self.mode == "audio":
+            return f"Audio · {self.audio_format.upper()}"
+        res = "Best" if self.resolution == "best" else f"{self.resolution}p"
+        if self.transcoded_preset:
+            preset_name = "HEVC Balanced" if self.transcoded_preset == "balanced" else "HEVC Compact"
+            return f"Video · {preset_name}"
+        container = "Auto" if self.video_container == "best" else self.video_container.upper()
+        label = f"Video · {res} · {container}"
+        if self.transcode_preset != "none" and self.status not in {"ready", "downloaded"}:
+            p = "HEVC Balanced" if self.transcode_preset == "balanced" else "HEVC Compact"
+            label += f" → {p}"
+        return label
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "url": self.url,
+            "site_key": self.site_key,
+            "mode": self.mode,
+            "resolution": self.resolution,
+            "video_container": self.video_container,
+            "audio_format": self.audio_format,
+            "transcode_preset": self.transcode_preset,
+            "transcoded_preset": self.transcoded_preset,
+            "clip_start": self.clip_start,
+            "clip_end": self.clip_end,
+            "exact_cut": self.exact_cut,
+            "is_live": self.is_live,
+            "live_from_start": self.live_from_start,
+            "max_duration_seconds": self.max_duration_seconds,
+            "playlist_group_id": self.playlist_group_id,
+            "playlist_title": self.playlist_title,
+            "playlist_index": self.playlist_index,
+            "status": self.status,
+            "title": self.title or self.url,
+            "thumbnail": self.thumbnail,
+            "duration": self.duration,
+            "progress": self.progress,
+            "downloaded_bytes": self.downloaded_bytes,
+            "total_bytes": self.total_bytes,
+            "speed": self.speed,
+            "eta": self.eta,
+            "elapsed_recording": self.elapsed_recording,
+            "filename": self.filename,
+            "final_size": self.final_size,
+            "original_size": self.original_size,
+            "transcode_speed": self.transcode_speed,
+            "format_label": self.format_label(),
+            "resumable": self.resumable,
+            "error": self.error,
+            "error_details": self.error_details,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "completed_at": self.completed_at,
+        }
+
+
+@dataclass
+class PlaylistGroup:
+    id: str
+    session_id: str
+    title: str
+    url: str
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "url": self.url,
+            "created_at": self.created_at,
+        }

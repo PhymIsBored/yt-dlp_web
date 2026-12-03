@@ -1,0 +1,34 @@
+services:
+  yt-dlp-web:
+    build: .
+    container_name: yt-dlp-web
+    ports:
+      - "5000:5000"
+    volumes:
+      # Shared read-only cookies folder (drop Netscape *.txt cookie files here)
+      - ./cookies:/cookies:ro
+      # Persistent config, auto-updated yt-dlp binary, private session cookies, and temp downloads
+      - ./data:/data
+    environment:
+      PORT: "5000"
+      TZ: "UTC"
+      PUID: "1000"
+      PGID: "1000"
+      # yt-dlp auto-update settings
+      YTDLP_CHANNEL: "stable" # "stable" or "nightly" (changeable in UI)
+      YTDLP_UPDATE_CRON: "0 4 * * *" # Daily at 04:00 (5-field cron format)
+      # Concurrency limits
+      MAX_CONCURRENT_DOWNLOADS: "4"
+      MAX_CONCURRENT_PER_SITE: "2"
+      MAX_CONCURRENT_TRANSCODES: "1"
+      TRANSCODE_THREADS: "0" # 0 = ffmpeg auto
+      TRANSCODE_RECOMMEND_MB: "250"
+      # Livestream & stale cleanup limits
+      MAX_LIVE_DURATION_SECONDS: "14400" # 4 hours failsafe cap
+      READY_TTL_SECONDS: "1800" # 30 min
+      CANCELLED_TTL_SECONDS: "3600" # 1 hour
+      ACTIVE_TTL_SECONDS: "21600" # 6 hours
+      CLEANUP_INTERVAL_SECONDS: "300" # 5 min
+      SESSION_COOKIE_TTL_DAYS: "30"
+      LOG_LEVEL: "INFO"
+    restart: unless-stopped

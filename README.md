@@ -1,0 +1,66 @@
+# yt-dlp Web
+
+A lightweight, self-hosted Docker web frontend for `yt-dlp` built with FastAPI, Server-Sent Events (SSE), and vanilla HTML/CSS/JS.
+
+## Features
+
+- **Instant Paste & Auto-Probe**: Paste any supported URL to automatically inspect title, thumbnail, available resolutions, playlists, and livestreams—or hit **Download** immediately with quick presets without waiting.
+- **Per-Browser Queue Isolation**: Multi-user LAN ready—each browser maintains its own isolated download queue via an `HttpOnly` session cookie while sharing server-wide `yt-dlp` update settings.
+- **Fair Global & Per-Site Concurrency**: Configurable global limit (`MAX_CONCURRENT_DOWNLOADS`) and per-domain limit (`MAX_CONCURRENT_PER_SITE`) so queuing many links from one website never blocks downloads from other websites.
+- **Playlists**: Automatically detects playlists (`watch?v=...&list=...` lets you pick **Single video** vs **Full playlist**), groups items under a collapsible playlist card, and supports zero-overhead streaming **Download ZIP** across ready files.
+- **Partial Video Clips**: Download specific start/end time ranges with fast keyframe cuts or optional frame-exact re-encoding (`--force-keyframes-at-cuts`).
+- **Livestream Recording**: Supports **From now** or **From start (DVR)**, optional max duration caps, crash-safe MPEG-TS capture, and a **Stop & Save** button that cleanly finalizes everything recorded so far.
+- **Server-Side HEVC + Opus Transcoding**: Shrink large videos directly on the server before downloading—either up-front or on any `Ready` video card—with two pure-CPU modern presets:
+  - **HEVC Balanced**: `libx265` CRF 24, `hvc1`, max 1080p, `libopus` 128k (`.mp4`)
+  - **HEVC Compact**: `libx265` CRF 29, `hvc1`, max 720p, `libopus` 64k (`.mp4`)
+- **Resumable Cancellations**: Cancelling preserves `.part` files so clicking **Resume** continues from where it stopped; dismissing or reloading cleans up partial files automatically.
+- **Automatic Cleanup**: Finished files are deleted from the server immediately after a verified full download to your machine, backed by periodic TTL cleanup for stale files.
+- **Automated `yt-dlp` Updates (`stable` / `nightly`)**: Switch channels live in Settings or update on a configurable 5-field cron schedule (`YTDLP_UPDATE_CRON`, default daily at `04:00`) using atomic binary replacement without interrupting running downloads.
+- **Hybrid Cookies**: Bind-mount shared read-only `*.txt` Netscape cookie files into `/cookies`, and/or upload private per-browser cookie files via the UI with built-in export instructions.
+
+## Quick Start (Docker Compose)
+
+```bash
+mkdir -p cookies data
+docker compose up -d --build
+```
+
+Then open `http://localhost:5000` (or your LAN host IP).
+
+### Volumes
+
+| Host Path | Container Path | Purpose |
+|---|---|---|
+| `./cookies` | `/cookies:ro` | Shared read-only folder for Netscape `*.txt` cookie files |
+| `./data` | `/data` | Persisted server settings, auto-updated `yt-dlp` binary, private session cookies, and temp download staging |
+
+### Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `5000` | HTTP listen port |
+| `TZ` | `UTC` | Timezone for cron update schedule & logs |
+| `PUID` / `PGID` | `1000` | Unprivileged UID/GID used inside container |
+| `YTDLP_CHANNEL` | `stable` | Initial `yt-dlp` channel (`stable` or `nightly`) |
+| `YTDLP_UPDATE_CRON` | `0 4 * * *` | 5-field cron schedule for automatic `yt-dlp` updates |
+| `MAX_CONCURRENT_DOWNLOADS` | `4` | Global max simultaneous downloads |
+| `MAX_CONCURRENT_PER_SITE` | `2` | Max simultaneous downloads per website domain |
+| `MAX_CONCURRENT_TRANSCODES` | `1` | Max simultaneous CPU HEVC transcodes |
+| `TRANSCODE_THREADS` | `0` | Optional ffmpeg CPU thread cap (`0` = auto) |
+| `TRANSCODE_RECOMMEND_MB` | `250` | Highlight **Shrink (HEVC)** on Ready videos larger than this (MB) |
+| `MAX_LIVE_DURATION_SECONDS` | `14400` | Failsafe max recording cap for livestreams (4 h) |
+| `READY_TTL_SECONDS` | `1800` | Max age for un-downloaded ready files (30 min) |
+| `CANCELLED_TTL_SECONDS` | `3600` | Max age for abandoned cancelled/failed partial files (1 h) |
+| `ACTIVE_TTL_SECONDS` | `21600` | Failsafe max age for stuck active jobs (6 h) |
+| `CLEANUP_INTERVAL_SECONDS` | `300` | Stale cleanup interval (5 min) |
+| `SESSION_COOKIE_TTL_DAYS` | `30` | Expiration for unused private session cookie folders |
+| `LOG_LEVEL` | `INFO` | Logging verbosity |
+
+## Development & Tests
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest -v
+```

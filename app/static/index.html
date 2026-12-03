@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>yt-dlp Web</title>
+    <script>
+        (function () {
+            try {
+                var saved = localStorage.getItem("ytdlp_theme");
+                var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+                var theme = (saved === "light" || saved === "dark") ? saved : (prefersDark ? "dark" : "light");
+                document.documentElement.setAttribute("data-theme", theme);
+            } catch (e) {
+                document.documentElement.setAttribute("data-theme", "dark");
+            }
+        })();
+    </script>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="brand">
+                <span class="brand-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                        <polyline points="7 10 12 15 17 10"/>
+                        <line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                </span>
+                <span class="brand-name">yt-dlp Web</span>
+                <button type="button" class="version-pill" id="version-pill" title="yt-dlp channel and version — click to open settings">
+                    <span class="version-dot" id="version-dot"></span>
+                    <span id="version-text">yt-dlp</span>
+                </button>
+            </div>
+            <div class="topbar-actions">
+                <button type="button" class="icon-btn" id="open-cookies-btn" title="Manage cookies">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"/>
+                        <path d="M8.5 8.5v.01"/><path d="M16 15.5v.01"/><path d="M12 12v.01"/><path d="M11 17v.01"/><path d="M7 14v.01"/>
+                    </svg>
+                    <span class="btn-label">Cookies</span>
+                    <span class="pill-count hidden" id="cookies-count-badge">0</span>
+                </button>
+                <button type="button" class="icon-btn" id="theme-toggle-btn" title="Switch light / dark mode" aria-label="Toggle theme">
+                    <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+                    </svg>
+                    <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+                    </svg>
+                </button>
+                <button type="button" class="icon-btn" id="open-settings-btn" title="Settings" aria-label="Open settings">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="3"/>
+                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- Hero URL Input & Options Card -->
+        <section class="card hero-card">
+            <form id="download-form" autocomplete="off">
+                <div class="url-row">
+                    <div class="url-input-wrap">
+                        <input
+                            type="url"
+                            id="url-input"
+                            placeholder="Paste a video, audio, playlist, or livestream URL…"
+                            maxlength="4096"
+                            spellcheck="false"
+                            aria-label="Media URL"
+                        >
+                        <button type="button" class="clear-url-btn hidden" id="clear-url-btn" aria-label="Clear URL">&times;</button>
+                    </div>
+                    <button type="submit" class="btn btn-primary submit-btn" id="submit-btn" disabled>
+                        <span id="submit-btn-label">Download</span>
+                    </button>
+                </div>
+
+                <!-- Always-available compact format & preset bar (enables instant download without waiting for probe) -->
+                <div class="options-bar">
+                    <div class="segmented" role="radiogroup" aria-label="Download type">
+                        <button type="button" class="seg-btn active" data-mode="video">Video</button>
+                        <button type="button" class="seg-btn" data-mode="audio">Audio</button>
+                    </div>
+
+                    <div class="option-group" id="video-options">
+                        <label class="inline-select">
+                            <span>Quality</span>
+                            <select id="resolution-select">
+                                <option value="best">Best available</option>
+                                <option value="2160">2160p (4K)</option>
+                                <option value="1440">1440p (2K)</option>
+                                <option value="1080">1080p</option>
+                                <option value="720">720p</option>
+                                <option value="480">480p</option>
+                                <option value="360">360p</option>
+                            </select>
+                        </label>
+                        <label class="inline-select">
+                            <span>Container</span>
+                            <select id="container-select">
+                                <option value="mp4">MP4</option>
+                                <option value="webm">WebM</option>
+                                <option value="best">Auto (Best)</option>
+                            </select>
+                        </label>
+                        <label class="inline-select" title="Optional server-side HEVC + Opus compression before downloading">
+                            <span>Transcode</span>
+                            <select id="transcode-select">
+                                <option value="none">Original</option>
+                                <option value="balanced">HEVC Balanced (≤1080p)</option>
+                                <option value="compact">HEVC Compact (≤720p)</option>
+                            </select>
+                        </label>
+                    </div>
+
+                    <div class="option-group hidden" id="audio-options">
+                        <label class="inline-select">
+                            <span>Format</span>
+                            <select id="audio-format-select">
+                                <option value="opus">Opus</option>
+                                <option value="mp3">MP3</option>
+                                <option value="m4a">M4A</option>
+                            </select>
+                        </label>
+                    </div>
+
+                    <div class="option-toggles">
+                        <button type="button" class="chip-toggle" id="toggle-clip-btn" title="Download only a time range of the video">
+                            Clip / Trim
+                        </button>
+                        <button type="button" class="chip-toggle" id="toggle-live-btn" title="Livestream recording options">
+                            Live options
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Partial Video / Clip Range Drawer -->
+                <div class="sub-drawer hidden" id="clip-drawer">
+                    <div class="drawer-row">
+                        <label class="field-compact">
+                            <span>Start</span>
+                            <input type="text" id="clip-start" placeholder="00:00" maxlength="16">
+                        </label>
+                        <label class="field-compact">
+                            <span>End</span>
+                            <input type="text" id="clip-end" placeholder="End of video" maxlength="16">
+                        </label>
+                        <label class="checkbox-inline" title="Re-encodes cut boundaries for frame-exact precision (slower)">
+                            <input type="checkbox" id="clip-exact">
+                            <span>Exact cut (re-encode)</span>
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Livestream Options Drawer -->
+                <div class="sub-drawer hidden" id="live-drawer">
+                    <div class="drawer-row">
+                        <div class="segmented segmented-sm" role="radiogroup" aria-label="Livestream start point">
+                            <button type="button" class="seg-btn active" data-live-start="now">From now</button>
+                            <button type="button" class="seg-btn" data-live-start="dvr">From start (DVR)</button>
+                        </div>
+                        <label class="inline-select">
+                            <span>Max duration</span>
+                            <select id="live-duration-select">
+                                <option value="">Until stopped</option>
+                                <option value="900">15 minutes</option>
+                                <option value="1800">30 minutes</option>
+                                <option value="3600">1 hour</option>
+                                <option value="7200">2 hours</option>
+                                <option value="custom">Custom…</option>
+                            </select>
+                        </label>
+                        <label class="field-compact hidden" id="live-custom-wrap">
+                            <span>Duration</span>
+                            <input type="text" id="live-custom-duration" placeholder="45:00" maxlength="16">
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Auto-Probe Loading / Error / Preview Area -->
+                <div class="probe-status hidden" id="probe-loading">
+                    <span class="spinner"></span>
+                    <span>Inspecting URL for formats and metadata… (you can start downloading immediately)</span>
+                </div>
+
+                <div class="probe-warning hidden" id="probe-error"></div>
+
+                <div class="probe-preview hidden" id="probe-preview">
+                    <!-- Playlist vs Single switch (for watch?v=...&list=... URLs) -->
+                    <div class="playlist-scope-bar hidden" id="playlist-scope-bar">
+                        <span class="scope-label">Playlist link detected:</span>
+                        <div class="segmented segmented-sm">
+                            <button type="button" class="seg-btn active" data-scope="single">Single video</button>
+                            <button type="button" class="seg-btn" data-scope="playlist" id="scope-playlist-btn">Full playlist</button>
+                        </div>
+                    </div>
+
+                    <div class="preview-body">
+                        <div class="preview-thumb-wrap">
+                            <img id="preview-thumb" alt="" referrerpolicy="no-referrer" class="hidden">
+                            <div class="thumb-placeholder" id="preview-thumb-placeholder">
+                                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8">
+                                    <polygon points="5 3 19 12 5 21 5 3"/>
+                                </svg>
+                            </div>
+                            <span class="thumb-badge hidden" id="preview-duration-badge"></span>
+                            <span class="thumb-badge live-badge hidden" id="preview-live-badge">LIVE</span>
+                        </div>
+                        <div class="preview-info">
+                            <div class="preview-title" id="preview-title"></div>
+                            <div class="preview-meta" id="preview-meta"></div>
+                        </div>
+                    </div>
+
+                    <!-- Playlist Entries Picker -->
+                    <div class="playlist-entries-wrap hidden" id="playlist-entries-wrap">
+                        <div class="playlist-entries-header">
+                            <span id="playlist-selected-summary">0 videos selected</span>
+                            <div class="playlist-select-actions">
+                                <button type="button" class="link-btn" id="playlist-select-all">Select all</button>
+                                <button type="button" class="link-btn" id="playlist-deselect-all">Deselect all</button>
+                            </div>
+                        </div>
+                        <div class="playlist-entries-list" id="playlist-entries-list"></div>
+                    </div>
+                </div>
+
+                <div class="form-error hidden" id="form-error" role="alert"></div>
+            </form>
+        </section>
+
+        <!-- Download Queue Section -->
+        <section class="queue-section">
+            <div class="queue-header">
+                <div class="queue-title-wrap">
+                    <h2>Queue</h2>
+                    <span class="count-pill" id="queue-count">0</span>
+                    <span class="sse-status hidden" id="sse-status">Reconnecting…</span>
+                </div>
+                <div class="queue-header-actions">
+                    <button type="button" class="btn btn-ghost btn-sm hidden" id="clear-finished-btn">Clear finished</button>
+                </div>
+            </div>
+
+            <div class="empty-queue" id="empty-queue">
+                <p>No active downloads yet. Paste a link above to begin.</p>
+            </div>
+
+            <div class="queue-list" id="queue-list"></div>
+        </section>
+    </main>
+
+    <!-- Settings Modal -->
+    <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="modal">
+            <div class="modal-header">
+                <h3 id="settings-title">Settings</h3>
+                <button type="button" class="icon-btn modal-close" data-close="settings-modal" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="setting-row">
+                    <div>
+                        <div class="setting-label">Appearance</div>
+                        <div class="setting-desc">Saved per browser</div>
+                    </div>
+                    <div class="segmented segmented-sm">
+                        <button type="button" class="seg-btn" data-theme-choice="light">Light</button>
+                        <button type="button" class="seg-btn" data-theme-choice="dark">Dark</button>
+                    </div>
+                </div>
+
+                <hr class="divider">
+
+                <div class="setting-row">
+                    <div>
+                        <div class="setting-label">yt-dlp Release Channel</div>
+                        <div class="setting-desc">Shared server setting — switches atomically without interrupting active downloads</div>
+                    </div>
+                    <div class="segmented segmented-sm" id="channel-segmented">
+                        <button type="button" class="seg-btn" data-channel="stable">Stable</button>
+                        <button type="button" class="seg-btn" data-channel="nightly">Nightly</button>
+                    </div>
+                </div>
+
+                <div class="info-box" id="ytdlp-status-box">
+                    <div class="info-grid">
+                        <span class="info-key">Installed version</span>
+                        <span class="info-val" id="set-version">—</span>
+                        <span class="info-key">Auto-update cron</span>
+                        <span class="info-val mono" id="set-cron">—</span>
+                        <span class="info-key">Next scheduled</span>
+                        <span class="info-val" id="set-next-update">—</span>
+                        <span class="info-key">Last update</span>
+                        <span class="info-val" id="set-last-update">Never</span>
+                    </div>
+                    <div class="update-msg hidden" id="set-update-msg"></div>
+                    <div class="info-box-actions">
+                        <button type="button" class="btn btn-secondary btn-sm" id="update-ytdlp-now-btn">Check / Update now</button>
+                    </div>
+                </div>
+
+                <div class="limits-summary" id="server-limits-summary"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Cookies Modal -->
+    <div class="modal-backdrop hidden" id="cookies-modal" role="dialog" aria-modal="true" aria-labelledby="cookies-title">
+        <div class="modal modal-lg">
+            <div class="modal-header">
+                <h3 id="cookies-title">Cookies</h3>
+                <button type="button" class="icon-btn modal-close" data-close="cookies-modal" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-intro">
+                    Cookies help download age-restricted, private, or bot-protected media. Active cookie files are automatically matched to the target site and copied to an isolated temp file per job.
+                </p>
+
+                <!-- Private Per-Browser Uploads -->
+                <div class="cookie-section">
+                    <div class="cookie-section-header">
+                        <h4>My Uploaded Cookies</h4>
+                        <span class="badge badge-accent">Private to this browser</span>
+                    </div>
+
+                    <div class="dropzone" id="cookie-dropzone">
+                        <input type="file" id="cookie-file-input" accept=".txt,text/plain" multiple hidden>
+                        <p><strong>Drop Netscape <code>.txt</code> cookie files here</strong> or <button type="button" class="link-btn" id="cookie-browse-btn">browse</button></p>
+                        <span class="dropzone-hint">Supports multiple per-site files (e.g. youtube.txt, instagram.txt)</span>
+                    </div>
+                    <div class="form-error hidden" id="cookie-error"></div>
+                    <div class="cookie-list" id="private-cookie-list"></div>
+                </div>
+
+                <!-- Shared Read-Only Host Cookies -->
+                <div class="cookie-section">
+                    <div class="cookie-section-header">
+                        <h4>Shared Server Cookies</h4>
+                        <span class="badge">Mounted <code>/cookies</code> (read-only)</span>
+                    </div>
+                    <div class="cookie-list" id="shared-cookie-list"></div>
+                </div>
+
+                <!-- Instructions -->
+                <details class="cookie-guide">
+                    <summary>How to export cookies from your browser</summary>
+                    <div class="guide-content">
+                        <p class="guide-note">
+                            Browsers prevent websites from automatically reading cookies belonging to other domains for security (Same-Origin Policy &amp; <code>HttpOnly</code>). Exporting a Netscape <code>cookies.txt</code> file is the standard workaround:
+                        </p>
+                        <ol>
+                            <li>Install an open-source Netscape cookie exporter extension:
+                                <strong>Get cookies.txt LOCALLY</strong> (Chrome / Edge / Brave) or
+                                <strong>cookies.txt</strong> (Firefox).
+                            </li>
+                            <li><strong>Tip for YouTube:</strong> Open a fresh <em>Private / Incognito</em> window, sign into your account, and navigate to <code>youtube.com/robots.txt</code>.</li>
+                            <li>Click the extension icon and export cookies in <strong>Netscape format</strong> (<code>.txt</code>).</li>
+                            <li>Close the Private window immediately (this prevents YouTube from rotating/invalidating your exported cookies).</li>
+                            <li>Upload the <code>.txt</code> file above (kept private to your browser) or place it into the server's bound <code>./cookies</code> Docker folder to share across your LAN.</li>
+                        </ol>
+                    </div>
+                </details>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+    <script type="module" src="/static/app.js"></script>
+</body>
+</html>
