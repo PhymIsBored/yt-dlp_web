@@ -15,12 +15,15 @@ const state = {
     playlistScope: "single",
     probeData: null,
     probeAbort: null,
+    probePromise: null,
     probeDebounce: null,
     lastProbedUrl: "",
     jobs: new Map(),
     playlists: new Map(),
     collapsedPlaylists: new Set(),
     openTranscodeMenuId: null,
+    openClipCardId: null,
+    clipDrafts: new Map(),
     settings: {
         ytdlp_channel: "stable",
         ytdlp_version: null,
@@ -76,6 +79,28 @@ function isValidUrl(value) {
     try {
         const u = new URL(value.trim());
         return (u.protocol === "http:" || u.protocol === "https:") && Boolean(u.hostname);
+    } catch {
+        return false;
+    }
+}
+
+function looksLikePlaylistUrl(value) {
+    try {
+        const u = new URL(value.trim());
+        if (u.searchParams.has("list") && u.searchParams.get("list")) return true;
+        const p = u.pathname.toLowerCase();
+        return /\/(playlist|playlists|sets|album|showcase|collection)(\/|$)/.test(p);
+    } catch {
+        return false;
+    }
+}
+
+function isPurePlaylistUrl(value) {
+    try {
+        const u = new URL(value.trim());
+        const p = u.pathname.toLowerCase();
+        if (/\/(playlist|playlists|sets|album|showcase|collection)(\/|$)/.test(p)) return true;
+        return u.searchParams.has("list") && !u.searchParams.has("v") && u.hostname.toLowerCase() !== "youtu.be";
     } catch {
         return false;
     }
@@ -176,6 +201,7 @@ function resetProbeUI() {
         state.probeAbort.abort();
         state.probeAbort = null;
     }
+    state.probePromise = null;
     state.probeData = null;
     state.lastProbedUrl = "";
     state.playlistScope = "single";
@@ -354,9 +380,11 @@ function renderProbePreview() {
     updateSubmitLabel();
 }
 
-async function runProbe(url) {
+function runProbe(url) {
     const trimmed = url.trim();
-    if (!isValidUrl(trimmed) || trimmed === state.lastProbedUrl) return;
+    if (!isValidUrl(trimmed)) return Promise.resolve(null);
+    if (trimmed === state.lastProbedUrl && state.probePromise) return state.probePromise;
+    if (trimmed === state.lastProbedUrl && state.probeData) return Promise.resolve(state.probeData);
 
     if (state.probeAbort) state.probeAbort.abort();
     const controller = new AbortController();
@@ -367,28 +395,39 @@ async function runProbe(url) {
     $("probe-error").classList.add("hidden");
     $("form-error").classList.add("hidden");
 
-    try {
-        const res = await fetch("/api/probe", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url: trimmed }),
-            signal: controller.signal,
-        });
-        const data = await res.json();
-        if (!res.ok) {
-            throw new Error(data.detail || "Could not inspect URL.");
+    const promise = (async () => {
+        try {
+            const res = await fetch("/api/probe", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ url: trimmed }),
+                signal: controller.signal,
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.detail || "Could not inspect URL.");
+            }
+            if ($("url-input").value.trim() !== trimmed) return null;
+            state.probeData = data;
+            state.playlistScope = data.type === "playlist" ? "playlist" : "single";
+            $("probe-loading").classList.add("hidden");
+            renderProbePreview();
+            return data;
+        } catch (err) {
+            if (err.name === "AbortError") return null;
+            $("probe-loading").classList.add("hidden");
+            $("probe-error").textContent = `Preview unavailable: ${err.message} — you can still click Download directly.`;
+            $("probe-error").classList.remove("hidden");
+            return null;
+        } finally {
+            if (state.probePromise === promise) {
+                state.probePromise = null;
+            }
         }
-        if ($("url-input").value.trim() !== trimmed) return;
-        state.probeData = data;
-        state.playlistScope = data.type === "playlist" ? "playlist" : "single";
-        $("probe-loading").classList.add("hidden");
-        renderProbePreview();
-    } catch (err) {
-        if (err.name === "AbortError") return;
-        $("probe-loading").classList.add("hidden");
-        $("probe-error").textContent = `Preview unavailable: ${err.message} — you can still click Download directly.`;
-        $("probe-error").classList.remove("hidden");
-    }
+    })();
+
+    state.probePromise = promise;
+    return promise;
 }
 
 function scheduleProbe(immediate = false) {
@@ -440,7 +479,7 @@ function formatTelemetryText(job) {
     if (job.status === "queued") {
         parts.push("Queued — waiting for available slot");
     } else if (job.status === "starting") {
-        parts.push("Starting yt-dlp…");
+        parts.push("Fetching media stream…");
     } else if (job.status === "downloading") {
         if (Number.isFinite(job.progress)) parts.push(`${job.progress.toFixed(1)}%`);
         const dl = formatBytes(job.downloaded_bytes);
@@ -468,7 +507,9 @@ function formatTelemetryText(job) {
         if (job.final_size) parts.push(formatBytes(job.final_size));
         if (job.filename) parts.push(job.filename);
     } else if (job.status === "downloaded") {
-        parts.push("Downloaded to your device · File deleted from server");
+        parts.push("Saved — kept on server until dismissed or page reload");
+        if (job.final_size) parts.push(formatBytes(job.final_size));
+        if (job.filename) parts.push(job.filename);
     } else if (job.status === "cancelled") {
         parts.push(
             job.resumable
@@ -697,22 +738,34 @@ function createJobCard(job) {
         cancelBtn.textContent = "Cancel";
         cancelBtn.onclick = () => apiAction(`/api/downloads/${job.id}/cancel`, "POST");
         actions.appendChild(cancelBtn);
-    } else if (job.status === "ready") {
+    } else if (job.status === "ready" || job.status === "downloaded") {
+        const isDownloaded = job.status === "downloaded";
         const dlLink = document.createElement("a");
-        dlLink.className = "btn btn-success btn-sm";
+        dlLink.className = `btn btn-sm ${isDownloaded ? "btn-secondary" : "btn-success"}`;
         dlLink.href = `/api/downloads/${encodeURIComponent(job.id)}/file`;
         dlLink.download = job.filename || "";
-        dlLink.textContent = job.final_size ? `Download (${formatBytes(job.final_size)})` : "Download";
+        const dlPrefix = isDownloaded ? "Download again" : "Download";
+        dlLink.textContent = job.final_size ? `${dlPrefix} (${formatBytes(job.final_size)})` : dlPrefix;
         actions.appendChild(dlLink);
+
+        if (job.has_original) {
+            const origLink = document.createElement("a");
+            origLink.className = "btn btn-secondary btn-sm";
+            origLink.href = `/api/downloads/${encodeURIComponent(job.id)}/file?variant=original`;
+            origLink.download = job.original_filename || "";
+            origLink.textContent = job.original_size ? `Original (${formatBytes(job.original_size)})` : "Original";
+            origLink.title = "Download the untouched original file";
+            actions.appendChild(origLink);
+        }
 
         if (job.mode === "video") {
             const menuWrap = document.createElement("div");
             menuWrap.className = "transcode-menu-wrap";
-            const isLarge = job.final_size && job.final_size >= (state.settings.transcode_recommend_mb || 250) * 1024 * 1024;
+            const isLarge = !job.transcoded_preset && job.final_size && job.final_size >= (state.settings.transcode_recommend_mb || 250) * 1024 * 1024;
             const xcBtn = document.createElement("button");
             xcBtn.type = "button";
             xcBtn.className = `btn btn-sm ${isLarge ? "btn-transcode" : "btn-secondary"}`;
-            xcBtn.textContent = isLarge ? "Shrink (HEVC) ▾" : "Transcode ▾";
+            xcBtn.textContent = job.transcoded_preset ? "Re-transcode ▾" : (isLarge ? "Shrink (HEVC) ▾" : "Transcode ▾");
             xcBtn.onclick = (e) => {
                 e.stopPropagation();
                 state.openTranscodeMenuId = state.openTranscodeMenuId === job.id ? null : job.id;
@@ -728,7 +781,7 @@ function createJobCard(job) {
                 const optBalanced = document.createElement("button");
                 optBalanced.type = "button";
                 optBalanced.className = "transcode-option";
-                optBalanced.innerHTML = "<strong>Balanced (HEVC + Opus)</strong><span>Max 1080p · CRF 24 · 128k Opus · ~50–65% smaller</span>";
+                optBalanced.innerHTML = "<strong>Balanced (HEVC + Opus)</strong><span>Max 1080p · CRF 24 · 128k Opus (from original)</span>";
                 optBalanced.onclick = () => {
                     state.openTranscodeMenuId = null;
                     apiAction(`/api/downloads/${job.id}/transcode`, "POST", { preset: "balanced" });
@@ -737,7 +790,7 @@ function createJobCard(job) {
                 const optCompact = document.createElement("button");
                 optCompact.type = "button";
                 optCompact.className = "transcode-option";
-                optCompact.innerHTML = "<strong>Compact (HEVC + Opus)</strong><span>Max 720p · CRF 29 · 64k Opus · ~70–85% smaller</span>";
+                optCompact.innerHTML = "<strong>Compact (HEVC + Opus)</strong><span>Max 720p · CRF 29 · 64k Opus (from original)</span>";
                 optCompact.onclick = () => {
                     state.openTranscodeMenuId = null;
                     apiAction(`/api/downloads/${job.id}/transcode`, "POST", { preset: "compact" });
@@ -749,11 +802,28 @@ function createJobCard(job) {
             actions.appendChild(menuWrap);
         }
 
+        const clipBtn = document.createElement("button");
+        clipBtn.type = "button";
+        const clipOpen = state.openClipCardId === job.id;
+        clipBtn.className = `btn btn-sm ${clipOpen ? "btn-primary" : "btn-secondary"}`;
+        clipBtn.textContent = clipOpen ? "Clip ▴" : "Clip";
+        clipBtn.title = "Cut a clip from this downloaded file on the server";
+        clipBtn.onclick = () => {
+            state.openClipCardId = clipOpen ? null : job.id;
+            renderQueue();
+        };
+        actions.appendChild(clipBtn);
+
         const dismissBtn = document.createElement("button");
         dismissBtn.type = "button";
         dismissBtn.className = "btn btn-ghost btn-sm";
         dismissBtn.textContent = "Dismiss";
-        dismissBtn.onclick = () => apiAction(`/api/downloads/${job.id}`, "DELETE");
+        dismissBtn.title = "Remove from queue and delete files (including original) from server";
+        dismissBtn.onclick = () => {
+            if (state.openClipCardId === job.id) state.openClipCardId = null;
+            state.clipDrafts.delete(job.id);
+            apiAction(`/api/downloads/${job.id}`, "DELETE");
+        };
         actions.appendChild(dismissBtn);
     } else if (job.status === "cancelled" || job.status === "failed") {
         const resumeBtn = document.createElement("button");
@@ -769,16 +839,124 @@ function createJobCard(job) {
         dismissBtn.textContent = "Dismiss";
         dismissBtn.onclick = () => apiAction(`/api/downloads/${job.id}`, "DELETE");
         actions.appendChild(dismissBtn);
-    } else if (job.status === "downloaded") {
-        const dismissBtn = document.createElement("button");
-        dismissBtn.type = "button";
-        dismissBtn.className = "btn btn-ghost btn-sm";
-        dismissBtn.textContent = "Dismiss";
-        dismissBtn.onclick = () => apiAction(`/api/downloads/${job.id}`, "DELETE");
-        actions.appendChild(dismissBtn);
     }
 
     main.appendChild(actions);
+
+    // Inline post-download Clip drawer
+    if ((job.status === "ready" || job.status === "downloaded") && state.openClipCardId === job.id) {
+        const draft = state.clipDrafts.get(job.id) || { start: "", end: "", exact: false, variant: "current", error: "" };
+        state.clipDrafts.set(job.id, draft);
+
+        const drawer = document.createElement("div");
+        drawer.className = "job-clip-drawer";
+
+        const row = document.createElement("div");
+        row.className = "clip-drawer-row";
+
+        const startLbl = document.createElement("label");
+        startLbl.className = "field-compact";
+        startLbl.innerHTML = "<span>Start</span>";
+        const startIn = document.createElement("input");
+        startIn.type = "text";
+        startIn.placeholder = "00:00";
+        startIn.maxLength = 16;
+        startIn.value = draft.start;
+        startIn.oninput = () => { draft.start = startIn.value; draft.error = ""; };
+        startLbl.appendChild(startIn);
+
+        const endLbl = document.createElement("label");
+        endLbl.className = "field-compact";
+        endLbl.innerHTML = "<span>End</span>";
+        const endIn = document.createElement("input");
+        endIn.type = "text";
+        endIn.placeholder = job.duration ? formatDuration(job.duration) : "End";
+        endIn.maxLength = 16;
+        endIn.value = draft.end;
+        endIn.oninput = () => { draft.end = endIn.value; draft.error = ""; };
+        endLbl.appendChild(endIn);
+
+        const exactLbl = document.createElement("label");
+        exactLbl.className = "checkbox-inline";
+        exactLbl.title = "Re-encodes clip for frame-accurate cuts (slower than instant stream copy)";
+        const exactCb = document.createElement("input");
+        exactCb.type = "checkbox";
+        exactCb.checked = Boolean(draft.exact);
+        exactCb.onchange = () => { draft.exact = exactCb.checked; };
+        const exactSpan = document.createElement("span");
+        exactSpan.textContent = "Exact cut";
+        exactLbl.append(exactCb, exactSpan);
+
+        row.append(startLbl, endLbl, exactLbl);
+
+        if (job.has_original) {
+            const srcLbl = document.createElement("label");
+            srcLbl.className = "inline-select";
+            srcLbl.innerHTML = "<span>Source</span>";
+            const srcSel = document.createElement("select");
+            srcSel.innerHTML = '<option value="current">Transcoded</option><option value="original">Original</option>';
+            srcSel.value = draft.variant || "current";
+            srcSel.onchange = () => { draft.variant = srcSel.value; };
+            srcLbl.appendChild(srcSel);
+            row.appendChild(srcLbl);
+        }
+
+        const goBtn = document.createElement("button");
+        goBtn.type = "button";
+        goBtn.className = "btn btn-primary btn-sm";
+        goBtn.textContent = "Create clip";
+        goBtn.onclick = async () => {
+            draft.error = "";
+            try {
+                const res = await fetch(`/api/downloads/${encodeURIComponent(job.id)}/clip`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        clip_start: draft.start.trim() || null,
+                        clip_end: draft.end.trim() || null,
+                        exact_cut: Boolean(draft.exact),
+                        source_variant: draft.variant || "current",
+                    }),
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    draft.error = data.detail || "Could not create clip.";
+                    renderQueue();
+                    return;
+                }
+                state.openClipCardId = null;
+                state.clipDrafts.delete(job.id);
+                state.jobs.set(data.id, data);
+                renderQueue();
+                showToast("Creating clip…");
+            } catch {
+                draft.error = "Network error creating clip.";
+                renderQueue();
+            }
+        };
+
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "btn btn-ghost btn-sm";
+        closeBtn.textContent = "Cancel";
+        closeBtn.onclick = () => {
+            state.openClipCardId = null;
+            renderQueue();
+        };
+
+        row.append(goBtn, closeBtn);
+        drawer.appendChild(row);
+
+        if (draft.error) {
+            const errEl = document.createElement("div");
+            errEl.className = "clip-drawer-error";
+            errEl.textContent = draft.error;
+            drawer.appendChild(errEl);
+        }
+
+        main.appendChild(drawer);
+    }
+
     card.append(thumbWrap, main);
     return card;
 }
@@ -827,11 +1005,14 @@ function createPlaylistCard(group, jobs) {
     const actions = document.createElement("div");
     actions.className = "playlist-card-actions";
 
-    if (readyCount > 0) {
+    const downloadableCount = readyCount + doneCount;
+    if (downloadableCount > 0) {
         const zipLink = document.createElement("a");
-        zipLink.className = "btn btn-success btn-sm";
+        zipLink.className = `btn btn-sm ${readyCount > 0 ? "btn-success" : "btn-secondary"}`;
         zipLink.href = `/api/playlists/${encodeURIComponent(group.id)}/zip`;
-        zipLink.textContent = `Download ZIP (${readyCount} ready)`;
+        zipLink.textContent = readyCount > 0
+            ? `Download ZIP (${downloadableCount})`
+            : `Download ZIP again (${downloadableCount})`;
         actions.appendChild(zipLink);
     }
 
@@ -1175,6 +1356,36 @@ async function handleSubmit(e) {
 
     $("form-error").classList.add("hidden");
 
+    // If this looks like a playlist URL and the selection window hasn't loaded yet,
+    // wait for probe and show the playlist selector instead of blindly downloading!
+    const probeReadyForUrl = Boolean(state.probeData && state.lastProbedUrl === url);
+    if (!probeReadyForUrl && looksLikePlaylistUrl(url)) {
+        clearTimeout(state.probeDebounce);
+        const btn = $("submit-btn");
+        const label = $("submit-btn-label");
+        btn.disabled = true;
+        label.textContent = "Loading playlist…";
+
+        const data = await runProbe(url);
+        if ($("url-input").value.trim() !== url) return;
+        updateSubmitLabel();
+
+        if (data && (data.type === "playlist" || data.type === "video_in_playlist")) {
+            const previewEl = $("probe-preview");
+            previewEl.classList.remove("highlight-pulse");
+            void previewEl.offsetWidth;
+            previewEl.classList.add("highlight-pulse");
+            previewEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            showToast("Playlist loaded — choose your selection, then click Download");
+            return;
+        }
+        if (!data && isPurePlaylistUrl(url)) {
+            $("form-error").textContent = "Could not load playlist entries. Please check the URL or cookies and try again.";
+            $("form-error").classList.remove("hidden");
+            return;
+        }
+    }
+
     const playlistActive = isPlaylistActive();
     const liveActive = !playlistActive && isLiveSelected();
 
@@ -1310,16 +1521,47 @@ function setupEventListeners() {
     };
     $("download-form").addEventListener("submit", handleSubmit);
 
+    // Mode & format preferences persisted in localStorage
+    function saveFormatPrefs() {
+        try {
+            localStorage.setItem("ytdlp_prefs", JSON.stringify({
+                mode: state.mode,
+                video_container: $("container-select").value,
+                audio_format: $("audio-format-select").value,
+            }));
+        } catch {}
+    }
+
+    function applyMode(mode) {
+        state.mode = mode === "audio" ? "audio" : "video";
+        document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
+        $("video-options").classList.toggle("hidden", state.mode !== "video");
+        $("audio-options").classList.toggle("hidden", state.mode !== "audio");
+    }
+
+    try {
+        const saved = JSON.parse(localStorage.getItem("ytdlp_prefs") || "null");
+        if (saved && typeof saved === "object") {
+            if (saved.mode) applyMode(saved.mode);
+            if (saved.video_container && [...$("container-select").options].some((o) => o.value === saved.video_container)) {
+                $("container-select").value = saved.video_container;
+            }
+            if (saved.audio_format && [...$("audio-format-select").options].some((o) => o.value === saved.audio_format)) {
+                $("audio-format-select").value = saved.audio_format;
+            }
+        }
+    } catch {}
+
     // Mode toggle (Video / Audio)
     document.querySelectorAll("[data-mode]").forEach((btn) => {
         btn.onclick = () => {
-            state.mode = btn.dataset.mode;
-            document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b === btn));
-            $("video-options").classList.toggle("hidden", state.mode !== "video");
-            $("audio-options").classList.toggle("hidden", state.mode !== "audio");
+            applyMode(btn.dataset.mode);
+            saveFormatPrefs();
             if (state.probeData) renderProbePreview();
         };
     });
+    $("container-select").addEventListener("change", saveFormatPrefs);
+    $("audio-format-select").addEventListener("change", saveFormatPrefs);
 
     // Clip & Live drawers
     $("toggle-clip-btn").onclick = () => {
