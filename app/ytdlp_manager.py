@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import compileall
+import hashlib
 import logging
 import os
 import shutil
 import sys
 import time
+import uuid
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -35,6 +39,7 @@ class YtdlpManager:
         self._effective_cron = self._validate_cron(config.update_cron)
         self._next_update_at: float | None = None
         self._fallback_binary: Path | None = None
+        self._unpacked_dir: Path | None = None
 
     @staticmethod
     def _validate_cron(expr: str) -> str:
@@ -53,8 +58,54 @@ class YtdlpManager:
             return self._fallback_binary
         return self._config.ytdlp_bin
 
+    def _prepare_unpacked_sync(self, zip_path: Path) -> Path | None:
+        """Unpack zipimport yt-dlp & compile .pyc bytecode once for ~5x faster subprocess startup."""
+        if not zip_path.is_file() or not zipfile.is_zipfile(zip_path):
+            return None
+
+        digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()[:16]
+        target_dir = self._config.ytdlp_dir / f"unpacked-{digest}"
+
+        if not (target_dir / "__main__.py").is_file():
+            tmp_dir = self._config.ytdlp_dir / f".unpacked-{digest}-{uuid.uuid4().hex[:8]}"
+            try:
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    zf.extractall(tmp_dir)
+                compileall.compile_dir(str(tmp_dir), quiet=1, force=False)
+                if target_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                else:
+                    os.replace(tmp_dir, target_dir)
+            except Exception as exc:
+                logger.warning("Failed precompiling yt-dlp zipapp (will run zipapp directly): %s", exc)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return None
+
+        # Keep current + 1 previous unpacked dir (safe for in-flight jobs), prune older ones
+        try:
+            unpacked_dirs = sorted(
+                (p for p in self._config.ytdlp_dir.iterdir() if p.is_dir() and p.name.startswith("unpacked-")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old_dir in unpacked_dirs[2:]:
+                if old_dir != target_dir:
+                    shutil.rmtree(old_dir, ignore_errors=True)
+        except OSError:
+            pass
+
+        return target_dir
+
+    async def _prepare_unpacked(self, zip_path: Path) -> None:
+        unpacked = await asyncio.to_thread(self._prepare_unpacked_sync, zip_path)
+        self._unpacked_dir = unpacked
+        if unpacked:
+            logger.info("Precompiled yt-dlp ready at %s", unpacked.name)
+
     def command_prefix(self) -> list[str]:
-        """Return argv prefix to execute yt-dlp reliably (even on noexec mounts or different python paths)."""
+        """Return argv prefix to execute yt-dlp fast (prefers precompiled unpacked dir over zipimport)."""
+        if self._unpacked_dir and (self._unpacked_dir / "__main__.py").is_file():
+            return [sys.executable, str(self._unpacked_dir)]
         bin_path = self.binary_path
         # Zipimport executable starts with shebang + PK zip header; invoke via sys.executable if Python script/zipapp
         try:
@@ -85,6 +136,9 @@ class YtdlpManager:
                     logger.info("Using system yt-dlp binary at %s", self._fallback_binary)
                 else:
                     logger.warning("No yt-dlp binary found at %s or PATH", target)
+
+        if self.binary_path.is_file():
+            await self._prepare_unpacked(self.binary_path)
 
         version = await self.read_version()
         if version:
@@ -198,6 +252,7 @@ class YtdlpManager:
                 os.chmod(staging_path, 0o755)
                 os.replace(staging_path, self._config.ytdlp_bin)
                 self._fallback_binary = None
+                await self._prepare_unpacked(self._config.ytdlp_bin)
 
                 last_line = output.splitlines()[-1] if output else f"Updated to {new_version}"
                 self._settings.update(

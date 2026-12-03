@@ -80,3 +80,26 @@ def test_invalid_cron_falls_back(test_config):
     store = SettingsStore(bad_cfg.settings_file, "stable")
     mgr = YtdlpManager(bad_cfg, store)
     assert mgr.get_status()["update_cron"] == "0 4 * * *"
+
+
+@pytest.mark.asyncio
+async def test_zipapp_precompile_unpacks_and_uses_unpacked_dir(test_config):
+    import zipfile
+
+    test_config.ytdlp_seed_path.parent.mkdir(parents=True, exist_ok=True)
+    # Build a minimal valid zipapp with shebang + __main__.py
+    tmp_zip = test_config.ytdlp_seed_path.with_suffix(".zip")
+    with zipfile.ZipFile(tmp_zip, "w") as zf:
+        zf.writestr("__main__.py", 'import sys\nif "--version" in sys.argv: print("2026.12.01")\n')
+    test_config.ytdlp_seed_path.write_bytes(b"#!/usr/bin/env python3\n" + tmp_zip.read_bytes())
+    os.chmod(test_config.ytdlp_seed_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP)
+
+    store = SettingsStore(test_config.settings_file, "stable")
+    mgr = YtdlpManager(test_config, store)
+    await mgr.initialize()
+
+    prefix = mgr.command_prefix()
+    assert len(prefix) == 2
+    assert "unpacked-" in prefix[1]
+    assert (Path(prefix[1]) / "__pycache__").is_dir()
+    assert store.get().ytdlp_version == "2026.12.01"
