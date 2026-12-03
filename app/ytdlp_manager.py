@@ -21,7 +21,7 @@ from app.config import AppConfig, Channel, SettingsStore
 
 logger = logging.getLogger(__name__)
 
-IMPERSONATE_FALLBACK_TARGET = "chrome,firefox"
+IMPERSONATE_FALLBACK_TARGET = "chrome"
 
 
 def should_retry_with_impersonate(error_text: str) -> bool:
@@ -124,7 +124,7 @@ class YtdlpManager:
             logger.info("Precompiled yt-dlp ready at %s", unpacked.name)
 
     def has_impersonate_support(self) -> bool:
-        """Return True if curl_cffi is available to our yt-dlp Python subprocess."""
+        """Return True if the active yt-dlp binary supports browser TLS impersonation."""
         if self._impersonate_supported is None:
             cmd = self.command_prefix()
             self._impersonate_supported = bool(
@@ -133,6 +133,37 @@ class YtdlpManager:
                 and importlib.util.find_spec("curl_cffi") is not None
             )
         return self._impersonate_supported
+
+    async def _probe_impersonate_support(self) -> bool:
+        """Ask the active yt-dlp binary directly whether our impersonation target is available."""
+        if not self.binary_path.is_file():
+            self._impersonate_supported = False
+            return False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self.command_prefix(),
+                "--list-impersonate-targets",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15)
+            output = (
+                stdout_b.decode("utf-8", errors="replace")
+                + "\n"
+                + stderr_b.decode("utf-8", errors="replace")
+            )
+            target_prefix = IMPERSONATE_FALLBACK_TARGET.lower()
+            supported = proc.returncode == 0 and any(
+                target_prefix in line.lower() and "unavailable" not in line.lower()
+                for line in output.splitlines()
+            )
+            self._impersonate_supported = supported
+            logger.info("yt-dlp browser impersonation (%s): %s", IMPERSONATE_FALLBACK_TARGET, "available" if supported else "unavailable")
+            return supported
+        except Exception as exc:
+            logger.warning("Failed checking yt-dlp impersonation support: %s", exc)
+            self._impersonate_supported = False
+            return False
 
     def command_prefix(self) -> list[str]:
         """Return argv prefix to execute yt-dlp fast (prefers precompiled unpacked dir over zipimport)."""
@@ -171,6 +202,7 @@ class YtdlpManager:
 
         if self.binary_path.is_file():
             await self._prepare_unpacked(self.binary_path)
+            await self._probe_impersonate_support()
 
         version = await self.read_version()
         if version:
@@ -285,6 +317,7 @@ class YtdlpManager:
                 os.replace(staging_path, self._config.ytdlp_bin)
                 self._fallback_binary = None
                 await self._prepare_unpacked(self._config.ytdlp_bin)
+                await self._probe_impersonate_support()
 
                 last_line = output.splitlines()[-1] if output else f"Updated to {new_version}"
                 self._settings.update(

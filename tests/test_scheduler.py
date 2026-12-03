@@ -282,6 +282,8 @@ from pathlib import Path
 if "--impersonate" not in sys.argv:
     sys.stderr.write("ERROR: [generic] zv89: Unable to download webpage: HTTP Error 403: Blocked\\n")
     sys.exit(1)
+imp_val = sys.argv[sys.argv.index("--impersonate") + 1]
+assert imp_val == "chrome", f"Unexpected impersonate target: {imp_val!r}"
 assert "--cookies" in sys.argv, f"Expected --cookies in {sys.argv}"
 out_arg = sys.argv[sys.argv.index("-o") + 1]
 out_dir = Path(out_arg).parent
