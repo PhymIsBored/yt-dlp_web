@@ -422,6 +422,7 @@ class QueueManager:
                     title=str(entry.get("title") or entry_url)[:300],
                     thumbnail=entry.get("thumbnail") if isinstance(entry.get("thumbnail"), str) else None,
                     duration=float(entry["duration"]) if isinstance(entry.get("duration"), (int, float)) else None,
+                    source_duration=float(entry["duration"]) if isinstance(entry.get("duration"), (int, float)) else None,
                 )
                 self._jobs[job.id] = job
                 created_jobs.append(job)
@@ -450,6 +451,7 @@ class QueueManager:
                 title=req.title.strip()[:300] if req.title else None,
                 thumbnail=req.thumbnail if isinstance(req.thumbnail, str) else None,
                 duration=req.duration,
+                source_duration=req.duration,
             )
             self._jobs[job.id] = job
             created_jobs.append(job)
@@ -793,6 +795,7 @@ class QueueManager:
                             job.thumbnail = thumb
                         if dur is not None and dur > 0:
                             job.duration = dur
+                            job.source_duration = dur
                         if is_live_flag and not job.is_live:
                             job.is_live = True
                             job.status = "recording"
@@ -934,6 +937,8 @@ class QueueManager:
                         )
                         if parsed_dur > 0:
                             job.duration = parsed_dur
+                            if not job.source_duration and job.clip_start is None and job.clip_end is None:
+                                job.source_duration = parsed_dur
 
                     ff_prog = parse_ffmpeg_progress_line(line)
                     if ff_prog is not None:
@@ -1441,18 +1446,113 @@ class QueueManager:
         if end_sec is not None and end_sec <= eff_start:
             raise ValueError("Clip end time must be greater than start time.")
 
-        src_dir = self.job_dir(source.id)
-        if req.source_variant == "original" and source.original_filename and (src_dir / source.original_filename).is_file():
-            src_name = source.original_filename
+        is_source_clip = source.clip_start is not None or source.clip_end is not None
+        is_from_live = bool(source.is_live or source.from_live)
+        full_duration = source.source_duration or (None if is_source_clip else source.duration)
+
+        if full_duration is not None and eff_start >= full_duration:
+            raise ValueError(
+                f"Clip start ({format_timestamp(eff_start)}) exceeds video duration ({format_timestamp(full_duration)})."
+            )
+
+        raw_title = source.title or source.url
+        base_title = re.sub(r"\s*\[Clip [^\]]+\]$", "", raw_title).strip() or raw_title
+
+        local_source_job = source
+        local_start = eff_start
+        local_end = end_sec
+        use_label_bounds = False
+
+        if is_source_clip:
+            src_start = source.clip_start or 0.0
+            src_end = source.clip_end
+            starts_before = eff_start < (src_start - 1e-3)
+            ends_after = src_end is not None and (end_sec is None or end_sec > (src_end + 1e-3))
+            exceeds_source_clip = starts_before or ends_after
+
+            if exceeds_source_clip:
+                if is_from_live:
+                    parent = self.get_job(session_id, source.parent_job_id) if source.parent_job_id else None
+                    parent_has_file = False
+                    if parent and parent.status in {"ready", "downloaded"}:
+                        p_dir = self.job_dir(parent.id)
+                        p_name = (
+                            parent.original_filename
+                            if req.source_variant == "original"
+                            and parent.original_filename
+                            and (p_dir / parent.original_filename).is_file()
+                            else parent.filename
+                        )
+                        parent_has_file = bool(p_name and (p_dir / p_name).is_file())
+                    if not parent or not parent_has_file:
+                        raise ValueError(
+                            "Cannot expand a clip from a livestream recording after the full recording has been dismissed."
+                        )
+                    local_source_job = parent
+                    local_start = eff_start
+                    local_end = end_sec
+                else:
+                    if not is_valid_http_url(source.url):
+                        raise ValueError("Cannot re-download clip: source URL is unavailable.")
+                    transcode_preset = (
+                        source.transcoded_preset
+                        if (
+                            source.mode == "video"
+                            and req.source_variant != "original"
+                            and source.transcoded_preset in {"balanced", "compact"}
+                        )
+                        else "none"
+                    )
+                    redownload_job = DownloadJob(
+                        id=str(uuid.uuid4()),
+                        session_id=session_id,
+                        url=source.url,
+                        site_key=source.site_key,
+                        mode=source.mode,
+                        resolution=source.resolution,
+                        video_container=source.video_container,
+                        audio_format=source.audio_format,
+                        transcode_preset=transcode_preset,  # type: ignore[arg-type]
+                        clip_start=eff_start,
+                        clip_end=end_sec,
+                        exact_cut=bool(req.exact_cut),
+                        status="queued",
+                        title=base_title[:300],
+                        thumbnail=source.thumbnail,
+                        duration=full_duration,
+                        source_duration=full_duration,
+                    )
+                    self._jobs[redownload_job.id] = redownload_job
+                    await self._emit_job(redownload_job)
+                    await self._schedule_downloads()
+                    logger.info(
+                        "Re-downloading expanded clip %s from %s (%s–%s)",
+                        redownload_job.id,
+                        source.id,
+                        format_timestamp(eff_start),
+                        format_timestamp(end_sec) if end_sec is not None else "end",
+                    )
+                    return redownload_job
+            else:
+                local_start = max(0.0, eff_start - src_start)
+                local_end = (end_sec - src_start) if end_sec is not None else None
+                use_label_bounds = True
+
+        src_dir = self.job_dir(local_source_job.id)
+        if (
+            req.source_variant == "original"
+            and local_source_job.original_filename
+            and (src_dir / local_source_job.original_filename).is_file()
+        ):
+            src_name = local_source_job.original_filename
         else:
-            src_name = source.filename
+            src_name = local_source_job.filename
         if not src_name or not (src_dir / src_name).is_file():
             raise ValueError("Source media file is no longer available on disk.")
         source_path = src_dir / src_name
 
         start_label = format_timestamp(eff_start)
         end_label = format_timestamp(end_sec) if end_sec is not None else "end"
-        base_title = source.title or source.url
 
         clip_job = DownloadJob(
             id=str(uuid.uuid4()),
@@ -1469,14 +1569,17 @@ class QueueManager:
             status="processing",
             title=f"{base_title} [Clip {start_label}–{end_label}]"[:300],
             thumbnail=source.thumbnail,
-            duration=source.duration,
+            duration=full_duration,
+            source_duration=full_duration,
+            from_live=is_from_live,
+            parent_job_id=source.parent_job_id if is_source_clip else source.id,
             progress=0.0,
         )
         self._jobs[clip_job.id] = clip_job
         await self._emit_job(clip_job)
 
         # Protect source directory from deletion while clipping reads it
-        source.active_transfers += 1
+        local_source_job.active_transfers += 1
 
         async def _run_clip() -> None:
             clip_dir = self.job_dir(clip_job.id)
@@ -1492,14 +1595,16 @@ class QueueManager:
                 out_path, out_dur = await run_local_clip(
                     source_path=source_path,
                     dest_dir=clip_dir,
-                    clip_start=eff_start,
-                    clip_end=end_sec,
+                    clip_start=local_start,
+                    clip_end=local_end,
                     exact_cut=bool(req.exact_cut),
                     mode=source.mode,
                     audio_format=source.audio_format,
                     threads=self._config.transcode_threads,
                     on_progress=_on_prog,
                     on_process_started=_on_started,
+                    label_start=eff_start if use_label_bounds else None,
+                    label_end=end_sec if use_label_bounds else None,
                 )
                 size = out_path.stat().st_size
                 clip_job.filename = out_path.name
@@ -1512,7 +1617,13 @@ class QueueManager:
                 clip_job.status = "ready"
                 clip_job.completed_at = time.time()
                 await self._emit_job(clip_job)
-                logger.info("Local clip %s created from %s: %s (%d bytes)", clip_job.id, source.id, out_path.name, size)
+                logger.info(
+                    "Local clip %s created from %s: %s (%d bytes)",
+                    clip_job.id,
+                    local_source_job.id,
+                    out_path.name,
+                    size,
+                )
             except asyncio.CancelledError:
                 clip_job.status = "cancelled"
                 clip_job.resumable = False
@@ -1528,7 +1639,7 @@ class QueueManager:
                     clip_job.error_details = str(exc)[:4000]
                 await self._emit_job(clip_job)
             finally:
-                source.active_transfers = max(0, source.active_transfers - 1)
+                local_source_job.active_transfers = max(0, local_source_job.active_transfers - 1)
                 self._active_procs.pop(clip_job.id, None)
                 self._active_downloads.pop(clip_job.id, None)
                 self._cancel_requested.discard(clip_job.id)

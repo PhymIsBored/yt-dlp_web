@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import time
 from dataclasses import dataclass
@@ -351,6 +352,8 @@ async def run_local_clip(
     threads: int = 0,
     on_progress: Callable[[float | None, str | None, float | None], Awaitable[None]] | None = None,
     on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
+    label_start: float | None = None,
+    label_end: float | None = None,
 ) -> tuple[Path, float | None]:
     """Clip an already-downloaded local media file into dest_dir using ffmpeg."""
     media = await ffprobe_media(source_path)
@@ -371,15 +374,18 @@ async def run_local_clip(
         clip_duration = max(0.1, media.duration - start_sec)
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    start_tag = f"{int(start_sec // 60):02d}m{int(start_sec % 60):02d}s"
-    end_tag = f"{int(end_sec // 60):02d}m{int(end_sec % 60):02d}s" if end_sec is not None else "end"
+    tag_start = start_sec if label_start is None else max(0.0, label_start)
+    tag_end = end_sec if label_start is None else label_end
+    start_tag = f"{int(tag_start // 60):02d}m{int(tag_start % 60):02d}s"
+    end_tag = f"{int(tag_end // 60):02d}m{int(tag_end % 60):02d}s" if tag_end is not None else "end"
 
     if exact_cut:
         ext = f".{audio_format}" if mode == "audio" else ".mp4"
     else:
         ext = source_path.suffix.lower() or (f".{audio_format}" if mode == "audio" else ".mp4")
 
-    final_name = f"{source_path.stem} [Clip {start_tag}-{end_tag}]{ext}"
+    base_stem = re.sub(r"\s*\[Clip [^\]]+\]$", "", source_path.stem).strip() or source_path.stem
+    final_name = f"{base_stem} [Clip {start_tag}-{end_tag}]{ext}"
     final_path = dest_dir / final_name
     temp_out = dest_dir / f".clipping{ext}"
     temp_out.unlink(missing_ok=True)

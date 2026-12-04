@@ -498,6 +498,209 @@ def test_retranscode_preserves_original_and_local_clip(test_config):
         assert client.get(f"/api/downloads/{clip_id}/file").status_code == 200
 
 
+def test_expanding_existing_clip_redownloads_and_smaller_trims_locally(test_config):
+    import json
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        return
+
+    # Fake yt-dlp records invocations and produces a file whenever re-download is triggered
+    invocations_log = test_config.data_dir / "ytdlp_invocations.jsonl"
+    fake_yt = test_config.ytdlp_bin
+    fake_yt.parent.mkdir(parents=True, exist_ok=True)
+    fake_yt.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+if "--version" in sys.argv:
+    print("2026.01.01", flush=True)
+    sys.exit(0)
+if "--list-impersonate-targets" in sys.argv:
+    sys.exit(0)
+with open({str(invocations_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+out_arg = sys.argv[sys.argv.index("-o") + 1]
+out_dir = Path(out_arg).parent
+print("YTDLP_META\\tDemo Podcast\\tNA\\t600\\tFalse", flush=True)
+(out_dir / "Demo Podcast [abc].mp4").write_bytes(b"REDOWNLOADED_CLIP_DATA" * 64)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_yt, stat.S_IRWXU)
+
+    app = create_app(test_config)
+    with TestClient(app) as client:
+        client.get("/api/queue")
+        sid = client.cookies.get("ytdlp_session")
+        qm = app.state.queue_manager
+
+        # Seed a completed 5s partial clip representing 01:00–01:05 of a 10:00 (600s) video
+        clip_src = DownloadJob(
+            id="clip-src-1",
+            session_id=sid,
+            url="https://youtube.com/watch?v=abc",
+            site_key="youtube.com",
+            mode="video",
+            resolution="1080",
+            video_container="mp4",
+            clip_start=60.0,
+            clip_end=65.0,
+            status="ready",
+            title="Demo Podcast [Clip 01:00–01:05]",
+            filename="Demo Podcast [Clip 01m00s-01m05s].mp4",
+            original_filename="Demo Podcast [Clip 01m00s-01m05s].mp4",
+            duration=5.0,
+            source_duration=600.0,
+        )
+        qm._jobs[clip_src.id] = clip_src
+        src_dir = qm.job_dir(clip_src.id)
+        src_dir.mkdir(parents=True)
+        src_file = src_dir / clip_src.filename
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=5:size=320x240:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+                "-c:v", "mpeg4", "-g", "24", "-q:v", "3",
+                "-c:a", "aac", "-b:a", "128k",
+                str(src_file),
+            ],
+            check=True,
+        )
+        clip_src.final_size = src_file.stat().st_size
+        clip_src.original_size = clip_src.final_size
+
+        # 1. Trimming SMALLER within 01:00–01:05 (01:01–01:04) trims locally via offset (NO yt-dlp!)
+        sub_res = client.post(
+            f"/api/downloads/{clip_src.id}/clip",
+            json={"clip_start": "01:01", "clip_end": "01:04", "exact_cut": False},
+        )
+        assert sub_res.status_code == 201, sub_res.text
+        sub_id = sub_res.json()["id"]
+        assert sub_res.json()["status"] == "processing"
+        for _ in range(100):
+            sj = next(j for j in client.get("/api/queue").json()["jobs"] if j["id"] == sub_id)
+            if sj["status"] in {"ready", "failed"}:
+                break
+            time.sleep(0.05)
+        assert sj["status"] == "ready", sj
+        assert not invocations_log.exists(), "Local sub-clip should NOT invoke yt-dlp"
+        assert sj["clip_start"] == 61.0 and sj["clip_end"] == 64.0
+        assert sj["source_duration"] == 600.0
+        assert sj["title"] == "Demo Podcast [Clip 01:01–01:04]"
+        assert "[Clip 01m01s-01m04s]" in sj["filename"]
+        assert sj["filename"].count("[Clip ") == 1
+        probe = json.loads(
+            subprocess.check_output(
+                ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", str(qm.job_dir(sub_id) / sj["filename"])],
+                text=True,
+            )
+        )
+        assert 2.0 <= float(probe["format"]["duration"]) <= 4.0
+
+        # 2. Making the clip BIGGER (00:45–02:00) re-downloads via yt-dlp with new --download-sections!
+        exp_res = client.post(
+            f"/api/downloads/{clip_src.id}/clip",
+            json={"clip_start": "00:45", "clip_end": "02:00", "exact_cut": True},
+        )
+        assert exp_res.status_code == 201, exp_res.text
+        exp_id = exp_res.json()["id"]
+        for _ in range(100):
+            ej = next(j for j in client.get("/api/queue").json()["jobs"] if j["id"] == exp_id)
+            if ej["status"] in {"ready", "failed"}:
+                break
+            time.sleep(0.05)
+        assert ej["status"] == "ready", ej
+        assert ej["clip_start"] == 45.0 and ej["clip_end"] == 120.0
+        assert ej["exact_cut"] is True
+        assert ej["resolution"] == "1080" and ej["video_container"] == "mp4"
+        assert ej["source_duration"] == 600.0
+        assert ej["title"] == "Demo Podcast"
+
+        invocations = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
+        assert len(invocations) == 1
+        cmd = invocations[0]
+        assert "--download-sections" in cmd
+        assert cmd[cmd.index("--download-sections") + 1] == "*00:45-02:00"
+        assert "--force-keyframes-at-cuts" in cmd
+
+        # 3. Expanding from the local sub-clip (01:01–01:04 -> 01:00–end) ALSO re-downloads via yt-dlp
+        exp2_res = client.post(
+            f"/api/downloads/{sub_id}/clip",
+            json={"clip_start": "01:00", "clip_end": None, "exact_cut": False},
+        )
+        assert exp2_res.status_code == 201, exp2_res.text
+        exp2_id = exp2_res.json()["id"]
+        for _ in range(100):
+            e2 = next(j for j in client.get("/api/queue").json()["jobs"] if j["id"] == exp2_id)
+            if e2["status"] in {"ready", "failed"}:
+                break
+            time.sleep(0.05)
+        assert e2["status"] == "ready", e2
+        invocations = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
+        assert len(invocations) == 2
+        assert invocations[1][invocations[1].index("--download-sections") + 1] == "*01:00-inf"
+
+        # 4. Clip start beyond full video duration (600s) is rejected cleanly with 400
+        bad_res = client.post(
+            f"/api/downloads/{clip_src.id}/clip",
+            json={"clip_start": "11:00", "clip_end": "12:00"},
+        )
+        assert bad_res.status_code == 400
+
+        # 5. Expanding a clip from a livestream uses parent recording if present, else fails cleanly (no yt-dlp!)
+        live_parent = DownloadJob(
+            id="live-rec-1",
+            session_id=sid,
+            url="https://twitch.tv/streamer",
+            site_key="twitch.tv",
+            mode="video",
+            is_live=True,
+            status="ready",
+            title="Live Broadcast",
+            filename="Live Broadcast.mp4",
+            original_filename="Live Broadcast.mp4",
+            duration=5.0,
+            source_duration=5.0,
+        )
+        qm._jobs[live_parent.id] = live_parent
+        lp_dir = qm.job_dir(live_parent.id)
+        lp_dir.mkdir(parents=True)
+        shutil.copy2(src_file, lp_dir / live_parent.filename)
+
+        # Create first local clip 00:01–00:03 from livestream recording
+        lc1 = client.post(f"/api/downloads/{live_parent.id}/clip", json={"clip_start": "00:01", "clip_end": "00:03"})
+        assert lc1.status_code == 201, lc1.text
+        lc1_id = lc1.json()["id"]
+        for _ in range(100):
+            j1 = next(j for j in client.get("/api/queue").json()["jobs"] if j["id"] == lc1_id)
+            if j1["status"] in {"ready", "failed"}:
+                break
+            time.sleep(0.05)
+        assert j1["status"] == "ready" and j1["from_live"] is True
+
+        # Expand 00:01–00:03 -> 00:00–00:04 while parent livestream recording is still present -> succeeds locally!
+        lc2 = client.post(f"/api/downloads/{lc1_id}/clip", json={"clip_start": "00:00", "clip_end": "00:04"})
+        assert lc2.status_code == 201, lc2.text
+        lc2_id = lc2.json()["id"]
+        for _ in range(100):
+            j2 = next(j for j in client.get("/api/queue").json()["jobs"] if j["id"] == lc2_id)
+            if j2["status"] in {"ready", "failed"}:
+                break
+            time.sleep(0.05)
+        assert j2["status"] == "ready", j2
+        assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == 2  # still no yt-dlp call for live!
+
+        # Dismiss parent livestream recording -> expanding clip now fails with 400
+        assert client.delete(f"/api/downloads/{live_parent.id}").status_code == 200
+        lc3 = client.post(f"/api/downloads/{lc1_id}/clip", json={"clip_start": "00:00", "clip_end": "00:04"})
+        assert lc3.status_code == 400
+
+
 def test_livestream_duration_clamping_and_clip_ignored(test_config):
     app = create_app(test_config)
     with TestClient(app) as client:

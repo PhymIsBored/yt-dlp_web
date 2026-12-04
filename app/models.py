@@ -99,6 +99,9 @@ class DownloadJob:
     title: str | None = None
     thumbnail: str | None = None
     duration: float | None = None
+    source_duration: float | None = None
+    from_live: bool = False
+    parent_job_id: str | None = None
     progress: float | None = None
     downloaded_bytes: int = 0
     total_bytes: int | None = None
@@ -169,6 +172,8 @@ class DownloadJob:
             "title": self.title or self.url,
             "thumbnail": self.thumbnail,
             "duration": self.duration,
+            "source_duration": self.source_duration,
+            "from_live": self.from_live,
             "progress": self.progress,
             "downloaded_bytes": self.downloaded_bytes,
             "total_bytes": self.total_bytes,
