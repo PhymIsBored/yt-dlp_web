@@ -72,6 +72,14 @@ async def test_atomic_updater_and_channel_switch(test_config):
     assert status2["ytdlp_version"] == "2026.12.01"
     assert len(events) >= 4
 
+    # Failed channel switch must keep previous channel intact on disk (BUG-10)
+    test_config.ytdlp_bin.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+    os.chmod(test_config.ytdlp_bin, stat.S_IRWXU)
+    failed = await mgr.set_channel_and_update("nightly")
+    assert failed["last_update_status"] == "error"
+    assert failed["ytdlp_channel"] == "stable"
+    assert SettingsStore(test_config.settings_file, "stable").get().ytdlp_channel == "stable"
+
 
 def test_invalid_cron_falls_back(test_config):
     from dataclasses import replace

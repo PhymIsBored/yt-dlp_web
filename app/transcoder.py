@@ -11,9 +11,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Literal
 
+from app.config import terminate_process_group
+
 logger = logging.getLogger(__name__)
 
 PresetName = Literal["balanced", "compact"]
+
+AUDIO_CODEC_ARGS: dict[str, list[str]] = {
+    "mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
+    "m4a": ["-c:a", "aac", "-b:a", "192k"],
+    "opus": ["-c:a", "libopus", "-b:a", "128k"],
+}
 
 
 @dataclass(frozen=True)
@@ -68,12 +76,23 @@ async def ffprobe_media(filepath: Path) -> MediaProbe:
         "-show_streams",
         str(filepath),
     ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError:
+        return MediaProbe(duration=None, width=None, height=None, has_audio=True)
+    try:
+        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except asyncio.TimeoutError:
+        await terminate_process_group(proc, signal.SIGKILL, grace_seconds=1.0)
+        return MediaProbe(duration=None, width=None, height=None, has_audio=True)
+    except asyncio.CancelledError:
+        await terminate_process_group(proc, signal.SIGKILL, grace_seconds=1.0)
+        raise
     if proc.returncode != 0:
         return MediaProbe(duration=None, width=None, height=None, has_audio=True)
 
@@ -102,6 +121,9 @@ async def ffprobe_media(filepath: Path) -> MediaProbe:
             w = stream.get("width")
             h = stream.get("height")
             if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                rotation = _extract_stream_rotation(stream)
+                if rotation is not None and abs(rotation) % 180 == 90:
+                    w, h = h, w
                 width = w
                 height = h
             if duration is None and stream.get("duration"):
@@ -115,6 +137,23 @@ async def ffprobe_media(filepath: Path) -> MediaProbe:
             has_audio = True
 
     return MediaProbe(duration=duration, width=width, height=height, has_audio=has_audio)
+
+
+def _extract_stream_rotation(stream: dict) -> int | None:
+    """Return display rotation angle in degrees from side_data_list or tags.rotate, if present."""
+    for side in stream.get("side_data_list") or []:
+        if isinstance(side, dict) and side.get("rotation") is not None:
+            try:
+                return int(round(float(side["rotation"])))
+            except (TypeError, ValueError):
+                pass
+    rot_tag = (stream.get("tags") or {}).get("rotate")
+    if rot_tag is not None:
+        try:
+            return int(round(float(rot_tag)))
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 def compute_scale_filter(width: int | None, height: int | None, max_short_side: int) -> str | None:
@@ -136,6 +175,24 @@ def compute_scale_filter(width: int | None, height: int | None, max_short_side: 
     new_w = max(2, int(round(width * scale_ratio)) // 2 * 2)
     new_h = max(2, int(round(height * scale_ratio)) // 2 * 2)
     return f"scale={new_w}:{new_h}:flags=lanczos"
+
+
+def _hevc_encoder_args(crf: int, ffmpeg_preset: str, threads: int) -> list[str]:
+    x265_params = f"pools={threads}:log-level=error" if threads > 0 else "log-level=error"
+    return [
+        "-c:v",
+        "libx265",
+        "-preset",
+        ffmpeg_preset,
+        "-crf",
+        str(crf),
+        "-pix_fmt",
+        "yuv420p",
+        "-tag:v",
+        "hvc1",
+        "-x265-params",
+        x265_params,
+    ]
 
 
 def build_ffmpeg_transcode_command(
@@ -170,79 +227,27 @@ def build_ffmpeg_transcode_command(
     if scale_filter:
         cmd.extend(["-vf", scale_filter])
 
-    x265_params = "log-level=error"
-    if threads > 0:
-        x265_params = f"pools={threads}:log-level=error"
-
-    cmd.extend(
-        [
-            "-c:v",
-            "libx265",
-            "-preset",
-            spec.ffmpeg_preset,
-            "-crf",
-            str(spec.crf),
-            "-pix_fmt",
-            "yuv420p",
-            "-tag:v",
-            "hvc1",
-            "-x265-params",
-            x265_params,
-        ]
-    )
+    cmd.extend(_hevc_encoder_args(spec.crf, spec.ffmpeg_preset, threads))
 
     if media.has_audio:
-        cmd.extend(
-            [
-                "-c:a",
-                "libopus",
-                "-b:a",
-                spec.opus_bitrate,
-                "-ac",
-                "2",
-            ]
-        )
+        cmd.extend(["-c:a", "libopus", "-b:a", spec.opus_bitrate, "-ac", "2"])
 
-    cmd.extend(
-        [
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-            str(output_path),
-        ]
-    )
+    cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(output_path)])
     return cmd
 
 
-async def run_hevc_transcode(
-    input_path: Path,
-    preset: PresetName,
-    threads: int = 0,
-    keep_source: bool = True,
+async def _run_ffmpeg_with_progress(
+    cmd: list[str],
+    temp_out: Path,
+    total_duration: float | None,
+    *,
+    emit_interval: float = 0.35,
+    compute_eta: bool = False,
+    error_label: str = "ffmpeg",
     on_progress: Callable[[float | None, str | None, float | None], Awaitable[None]] | None = None,
     on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
-) -> Path:
-    """Transcode input_path into an HEVC + Opus MP4 file, preserving the original by default."""
-    spec = PRESETS[preset]
-    media = await ffprobe_media(input_path)
-
-    directory = input_path.parent
-    temp_out = directory / f".transcoding-{preset}.mp4"
-    temp_out.unlink(missing_ok=True)
-
-    # Strip any prior [HEVC-...] tag if user re-transcodes
-    stem = input_path.stem
-    for p in PRESETS.values():
-        tag = f" [{p.suffix}]"
-        if stem.endswith(tag):
-            stem = stem[: -len(tag)]
-    final_name = f"{stem} [{spec.suffix}].mp4"
-    final_path = directory / final_name
-
-    cmd = build_ffmpeg_transcode_command(input_path, temp_out, preset, media, threads=threads)
-    logger.info("Starting HEVC transcode (%s) on %s", preset, input_path.name)
-
+) -> None:
+    """Spawn ffmpeg with `-progress pipe:1`, report progress, validate output, and clean up safely on error/cancel."""
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -290,18 +295,18 @@ async def run_hevc_transcode(
                     speed_str = val
             elif key == "progress":
                 now = time.monotonic()
-                if val == "end" or now - last_emit >= 0.35:
+                if val == "end" or now - last_emit >= emit_interval:
                     last_emit = now
                     pct: float | None = None
                     eta: float | None = None
-                    if media.duration and out_time_us is not None and out_time_us >= 0:
+                    if total_duration and out_time_us is not None and out_time_us >= 0:
                         elapsed_media = out_time_us / 1_000_000.0
-                        pct = min(99.9 if val != "end" else 100.0, round(elapsed_media * 100.0 / media.duration, 1))
-                        if speed_str and speed_str.endswith("x"):
+                        pct = min(99.9 if val != "end" else 100.0, round(elapsed_media * 100.0 / total_duration, 1))
+                        if compute_eta and speed_str and speed_str.endswith("x"):
                             try:
                                 spd = float(speed_str[:-1])
                                 if spd > 0:
-                                    eta = max(0.0, (media.duration - elapsed_media) / spd)
+                                    eta = max(0.0, (total_duration - elapsed_media) / spd)
                             except ValueError:
                                 pass
                     if on_progress:
@@ -312,33 +317,59 @@ async def run_hevc_transcode(
 
         if rc != 0:
             err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(err_text or f"ffmpeg transcode failed with exit code {rc}")
-
+            raise RuntimeError(err_text or f"{error_label} failed with exit code {rc}")
         if not temp_out.is_file() or temp_out.stat().st_size == 0:
-            raise RuntimeError("Transcode finished without producing a valid video file.")
-
-        os.replace(temp_out, final_path)
-        if not keep_source and final_path != input_path:
-            input_path.unlink(missing_ok=True)
-        return final_path
-
+            raise RuntimeError(f"{error_label} finished without producing a valid media file.")
     except BaseException:
         if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3)
-            except Exception:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+            await terminate_process_group(proc, signal.SIGTERM, grace_seconds=3.0)
         stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
         temp_out.unlink(missing_ok=True)
         raise
 
+
+async def run_hevc_transcode(
+    input_path: Path,
+    preset: PresetName,
+    threads: int = 0,
+    keep_source: bool = True,
+    on_progress: Callable[[float | None, str | None, float | None], Awaitable[None]] | None = None,
+    on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
+) -> Path:
+    """Transcode input_path into an HEVC + Opus MP4 file, preserving the original by default."""
+    spec = PRESETS[preset]
+    media = await ffprobe_media(input_path)
+
+    directory = input_path.parent
+    temp_out = directory / f".transcoding-{preset}.mp4"
+    temp_out.unlink(missing_ok=True)
+
+    # Strip any prior [HEVC-...] tag if user re-transcodes
+    stem = input_path.stem
+    for p in PRESETS.values():
+        tag = f" [{p.suffix}]"
+        if stem.endswith(tag):
+            stem = stem[: -len(tag)]
+    final_path = directory / f"{stem} [{spec.suffix}].mp4"
+
+    cmd = build_ffmpeg_transcode_command(input_path, temp_out, preset, media, threads=threads)
+    logger.info("Starting HEVC transcode (%s) on %s", preset, input_path.name)
+
+    await _run_ffmpeg_with_progress(
+        cmd,
+        temp_out,
+        media.duration,
+        emit_interval=0.35,
+        compute_eta=True,
+        error_label="ffmpeg transcode",
+        on_progress=on_progress,
+        on_process_started=on_process_started,
+    )
+    os.replace(temp_out, final_path)
+    if not keep_source and final_path != input_path:
+        input_path.unlink(missing_ok=True)
+    return final_path
 
 
 async def run_local_clip(
@@ -385,21 +416,11 @@ async def run_local_clip(
         ext = source_path.suffix.lower() or (f".{audio_format}" if mode == "audio" else ".mp4")
 
     base_stem = re.sub(r"\s*\[Clip [^\]]+\]$", "", source_path.stem).strip() or source_path.stem
-    final_name = f"{base_stem} [Clip {start_tag}-{end_tag}]{ext}"
-    final_path = dest_dir / final_name
+    final_path = dest_dir / f"{base_stem} [Clip {start_tag}-{end_tag}]{ext}"
     temp_out = dest_dir / f".clipping{ext}"
     temp_out.unlink(missing_ok=True)
 
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-progress",
-        "pipe:1",
-        "-nostats",
-    ]
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
 
     if exact_cut:
         # Fast coarse seek before -i, then frame-accurate seek after -i
@@ -412,41 +433,19 @@ async def run_local_clip(
             cmd.extend(["-ss", f"{fine_seek:.3f}"])
         if clip_duration is not None and end_sec is not None:
             cmd.extend(["-t", f"{clip_duration:.3f}"])
-
         if threads > 0:
             cmd.extend(["-threads", str(threads)])
 
         if mode == "audio":
-            codec_args = {
-                "mp3": ["-vn", "-c:a", "libmp3lame", "-q:a", "2"],
-                "m4a": ["-vn", "-c:a", "aac", "-b:a", "192k"],
-                "opus": ["-vn", "-c:a", "libopus", "-b:a", "128k"],
-            }[audio_format]
-            cmd.extend(codec_args)
+            cmd.extend(["-vn", *AUDIO_CODEC_ARGS[audio_format]])
         else:
-            x265_params = f"pools={threads}:log-level=error" if threads > 0 else "log-level=error"
             cmd.extend(["-map", "0:v:0"])
             if media.has_audio:
                 cmd.extend(["-map", "0:a:0?"])
             scale_filter = compute_scale_filter(media.width, media.height, 8640)
             if scale_filter:
                 cmd.extend(["-vf", scale_filter])
-            cmd.extend(
-                [
-                    "-c:v",
-                    "libx265",
-                    "-preset",
-                    "fast",
-                    "-crf",
-                    "22",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-tag:v",
-                    "hvc1",
-                    "-x265-params",
-                    x265_params,
-                ]
-            )
+            cmd.extend(_hevc_encoder_args(22, "fast", threads))
             if media.has_audio:
                 cmd.extend(["-c:a", "libopus", "-b:a", "128k", "-ac", "2"])
             cmd.extend(["-movflags", "+faststart"])
@@ -467,85 +466,16 @@ async def run_local_clip(
     cmd.append(str(temp_out))
     logger.info("Clipping %s (%s-%s, exact=%s)", source_path.name, start_tag, end_tag, exact_cut)
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+    await _run_ffmpeg_with_progress(
+        cmd,
+        temp_out,
+        clip_duration,
+        emit_interval=0.3,
+        compute_eta=False,
+        error_label="ffmpeg clip",
+        on_progress=on_progress,
+        on_process_started=on_process_started,
     )
-    if on_process_started:
-        on_process_started(proc)
-
-    stderr_chunks: list[bytes] = []
-
-    async def _drain_stderr() -> None:
-        assert proc.stderr is not None
-        while True:
-            chunk = await proc.stderr.read(4096)
-            if not chunk:
-                break
-            if len(stderr_chunks) < 64:
-                stderr_chunks.append(chunk)
-
-    stderr_task = asyncio.create_task(_drain_stderr())
-
-    try:
-        assert proc.stdout is not None
-        out_time_us: int | None = None
-        speed_str: str | None = None
-        last_emit = 0.0
-
-        while True:
-            raw_line = await proc.stdout.readline()
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            if key == "out_time_us":
-                try:
-                    out_time_us = int(val)
-                except ValueError:
-                    pass
-            elif key == "speed":
-                val = val.strip()
-                if val and val != "N/A":
-                    speed_str = val
-            elif key == "progress":
-                now = time.monotonic()
-                if val == "end" or now - last_emit >= 0.3:
-                    last_emit = now
-                    pct: float | None = None
-                    if clip_duration and out_time_us is not None and out_time_us >= 0:
-                        pct = min(99.9 if val != "end" else 100.0, round((out_time_us / 1_000_000.0) * 100.0 / clip_duration, 1))
-                    if on_progress:
-                        await on_progress(pct, speed_str, None)
-
-        rc = await proc.wait()
-        await stderr_task
-        if rc != 0:
-            err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(err_text or f"ffmpeg clip failed with exit code {rc}")
-        if not temp_out.is_file() or temp_out.stat().st_size == 0:
-            raise RuntimeError("Clipping finished without producing a valid media file.")
-
-        os.replace(temp_out, final_path)
-        out_probe = await ffprobe_media(final_path)
-        return final_path, out_probe.duration or clip_duration
-    except BaseException:
-        if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3)
-            except Exception:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-        stderr_task.cancel()
-        temp_out.unlink(missing_ok=True)
-        raise
+    os.replace(temp_out, final_path)
+    out_probe = await ffprobe_media(final_path)
+    return final_path, out_probe.duration or clip_duration

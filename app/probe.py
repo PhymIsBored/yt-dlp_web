@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import signal
 import tempfile
 import time
@@ -11,7 +10,7 @@ from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from app.config import is_valid_http_url, normalize_site_key
+from app.config import normalize_site_key, terminate_process_group, validate_url_target
 from app.cookies import CookieManager
 from app.ytdlp_manager import IMPERSONATE_FALLBACK_TARGET, YtdlpManager, should_retry_with_impersonate
 
@@ -20,6 +19,8 @@ logger = logging.getLogger(__name__)
 PROBE_TIMEOUT_SECONDS = 35
 PROBE_CACHE_TTL_SECONDS = 600
 PROBE_CACHE_MAX_ITEMS = 100
+MAX_PROBE_STDOUT_BYTES = 16 * 1024 * 1024  # 16 MB
+MAX_PROBE_STDERR_BYTES = 256 * 1024  # 256 KB
 STANDARD_HEIGHTS = (2160, 1440, 1080, 720, 480, 360, 240, 144)
 
 
@@ -66,7 +67,25 @@ class ProbeInfoCache:
         return info
 
     def evict(self, session_id: str, url: str) -> None:
-        self._entries.pop((session_id, url.strip()), None)
+        clean = url.strip()
+        removed = self._entries.pop((session_id, clean), None)
+        canonical: str | None = None
+        if removed is not None:
+            raw_canon = removed[1].get("webpage_url")
+            if isinstance(raw_canon, str) and raw_canon.strip():
+                canonical = raw_canon.strip()
+                self._entries.pop((session_id, canonical), None)
+        # Also drop any alias keys in this session that point to the same canonical URL
+        for key in list(self._entries.keys()):
+            if key[0] != session_id:
+                continue
+            entry_canon = self._entries[key][1].get("webpage_url")
+            if isinstance(entry_canon, str) and entry_canon.strip() in {clean, canonical}:
+                self._entries.pop(key, None)
+
+    def evict_session(self, session_id: str) -> None:
+        for key in [k for k in self._entries if k[0] == session_id]:
+            self._entries.pop(key, None)
 
 
 def _looks_like_video_in_playlist(url: str) -> bool:
@@ -200,7 +219,7 @@ def _normalize_single_video(info: dict, url: str) -> dict:
     }
 
 
-def _normalize_playlist_entries(info: dict, fallback_url: str) -> list[dict]:
+def _normalize_playlist_entries(info: dict) -> list[dict]:
     entries = info.get("entries") or []
     result: list[dict] = []
     for idx, entry in enumerate(entries, start=1):
@@ -228,6 +247,25 @@ def _normalize_playlist_entries(info: dict, fallback_url: str) -> list[dict]:
     return result
 
 
+async def _read_stream_capped(stream: asyncio.StreamReader, max_bytes: int, *, raise_on_limit: bool) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if total + len(chunk) > max_bytes:
+            if raise_on_limit:
+                raise RuntimeError("Probe output exceeded maximum size limit.")
+            if total < max_bytes:
+                chunks.append(chunk[: max_bytes - total])
+                total = max_bytes
+            continue
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 async def _run_ytdlp_json(
     ytdlp: YtdlpManager,
     url: str,
@@ -251,7 +289,7 @@ async def _run_ytdlp_json(
         cmd.extend(["--impersonate", impersonate])
     if cookie_path:
         cmd.extend(["--cookies", str(cookie_path)])
-    cmd.append(url)
+    cmd.extend(["--", url])
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -259,47 +297,41 @@ async def _run_ytdlp_json(
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+    assert proc.stdout is not None and proc.stderr is not None
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=PROBE_TIMEOUT_SECONDS)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=2)
-        except Exception:
-            pass
+        stdout_b, stderr_b = await asyncio.wait_for(
+            asyncio.gather(
+                _read_stream_capped(proc.stdout, MAX_PROBE_STDOUT_BYTES, raise_on_limit=True),
+                _read_stream_capped(proc.stderr, MAX_PROBE_STDERR_BYTES, raise_on_limit=False),
+            ),
+            timeout=PROBE_TIMEOUT_SECONDS,
+        )
+        await proc.wait()
+    except BaseException:
+        await terminate_process_group(proc, signal.SIGKILL, grace_seconds=1.0)
         raise
 
     stdout = stdout_b.decode("utf-8", errors="replace").strip()
     stderr = stderr_b.decode("utf-8", errors="replace").strip()
 
-    if not stdout:
-        err_line = stderr.splitlines()[-1] if stderr else f"yt-dlp probe failed (exit {proc.returncode})"
-        if (
-            impersonate is None
-            and ytdlp.has_impersonate_support()
-            and should_retry_with_impersonate(stderr or err_line)
-        ):
-            logger.info("Probe hit bot/403 block for %s; retrying with browser impersonation", url)
-            return await _run_ytdlp_json(
-                ytdlp,
-                url,
-                cookie_path,
-                flat_playlist=flat_playlist,
-                no_playlist=no_playlist,
-                impersonate=IMPERSONATE_FALLBACK_TARGET,
-            )
-        raise RuntimeError(err_line)
+    if stdout:
+        # --dump-single-json should emit one JSON object; handle any extra lines defensively
+        for line in reversed(stdout.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    continue
 
-    # --dump-single-json should emit one JSON object; handle any extra lines defensively
-    for line in reversed(stdout.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            return json.loads(line)
-
-    err_line = stderr.splitlines()[-1] if stderr else "Could not parse probe response from yt-dlp."
+    fallback_err = (
+        f"yt-dlp probe failed (exit {proc.returncode})"
+        if not stdout
+        else "Could not parse probe response from yt-dlp."
+    )
+    err_line = stderr.splitlines()[-1] if stderr else fallback_err
     if (
         impersonate is None
         and ytdlp.has_impersonate_support()
@@ -325,97 +357,111 @@ async def probe_url(
     url: str,
     force_single: bool = False,
     probe_cache: ProbeInfoCache | None = None,
+    allow_private_urls: bool = False,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> dict:
     url = url.strip()
-    if not is_valid_http_url(url):
-        raise ValueError("Please enter a valid HTTP or HTTPS URL.")
+    await asyncio.to_thread(validate_url_target, url, allow_private=allow_private_urls)
 
-    with tempfile.TemporaryDirectory(prefix="probe-", dir=str(tmp_root)) as temp_dir_str:
-        cookie_path = cookie_manager.build_job_cookie_file(session_id, url, Path(temp_dir_str))
+    async def _do_probe() -> dict:
+        with tempfile.TemporaryDirectory(prefix="probe-", dir=str(tmp_root)) as temp_dir_str:
+            cookie_path = cookie_manager.build_job_cookie_file(session_id, url, Path(temp_dir_str))
+            video_in_playlist = (not force_single) and _looks_like_video_in_playlist(url)
 
-        video_in_playlist = (not force_single) and _looks_like_video_in_playlist(url)
+            if video_in_playlist:
+                single_task = asyncio.create_task(
+                    _run_ytdlp_json(ytdlp, url, cookie_path, flat_playlist=False, no_playlist=True)
+                )
+                playlist_task = asyncio.create_task(
+                    _run_ytdlp_json(ytdlp, url, cookie_path, flat_playlist=True, no_playlist=False)
+                )
+                try:
+                    single_res, playlist_res = await asyncio.gather(
+                        single_task, playlist_task, return_exceptions=True
+                    )
+                except BaseException:
+                    single_task.cancel()
+                    playlist_task.cancel()
+                    await asyncio.gather(single_task, playlist_task, return_exceptions=True)
+                    raise
 
-        if video_in_playlist:
-            single_task = asyncio.create_task(
-                _run_ytdlp_json(ytdlp, url, cookie_path, flat_playlist=False, no_playlist=True)
+                single_data = _normalize_single_video(single_res, url) if isinstance(single_res, dict) else None
+                if isinstance(single_res, dict) and probe_cache is not None:
+                    probe_cache.put(session_id, url, single_res)
+                playlist_entries: list[dict] = []
+                playlist_title: str | None = None
+                if isinstance(playlist_res, dict) and playlist_res.get("_type") == "playlist":
+                    playlist_entries = _normalize_playlist_entries(playlist_res)
+                    playlist_title = playlist_res.get("title") or "Playlist"
+
+                if single_data is None and not playlist_entries:
+                    err = single_res if isinstance(single_res, Exception) else playlist_res
+                    raise RuntimeError(str(err))
+
+                if playlist_entries and (len(playlist_entries) > 1 or single_data is None):
+                    return {
+                        "type": "video_in_playlist" if single_data else "playlist",
+                        "url": url,
+                        "site_key": normalize_site_key(url),
+                        "single": single_data,
+                        "playlist": {
+                            "title": playlist_title or "Playlist",
+                            "count": len(playlist_entries),
+                            "thumbnail": playlist_entries[0].get("thumbnail")
+                            or (single_data.get("thumbnail") if single_data else None),
+                            "entries": playlist_entries,
+                        },
+                        "cookies_applied": cookie_path is not None,
+                    }
+                if single_data:
+                    return {
+                        "type": "video",
+                        "url": url,
+                        "site_key": single_data["site_key"],
+                        "single": single_data,
+                        "playlist": None,
+                        "cookies_applied": cookie_path is not None,
+                    }
+
+            info = await _run_ytdlp_json(
+                ytdlp,
+                url,
+                cookie_path,
+                flat_playlist=not force_single,
+                no_playlist=force_single,
             )
-            playlist_task = asyncio.create_task(
-                _run_ytdlp_json(ytdlp, url, cookie_path, flat_playlist=True, no_playlist=False)
-            )
-            single_res, playlist_res = await asyncio.gather(single_task, playlist_task, return_exceptions=True)
 
-            single_data = _normalize_single_video(single_res, url) if isinstance(single_res, dict) else None
-            if isinstance(single_res, dict) and probe_cache is not None:
-                probe_cache.put(session_id, url, single_res)
-            playlist_entries: list[dict] = []
-            playlist_title: str | None = None
-            if isinstance(playlist_res, dict) and playlist_res.get("_type") == "playlist":
-                playlist_entries = _normalize_playlist_entries(playlist_res, url)
-                playlist_title = playlist_res.get("title") or "Playlist"
-
-            if single_data is None and not playlist_entries:
-                err = single_res if isinstance(single_res, Exception) else playlist_res
-                raise RuntimeError(str(err))
-
-            if playlist_entries and len(playlist_entries) > 1:
+            if info.get("_type") == "playlist":
+                entries = _normalize_playlist_entries(info)
+                if not entries:
+                    raise RuntimeError("Playlist appears empty or inaccessible.")
                 return {
-                    "type": "video_in_playlist" if single_data else "playlist",
+                    "type": "playlist",
                     "url": url,
                     "site_key": normalize_site_key(url),
-                    "single": single_data,
+                    "single": None,
                     "playlist": {
-                        "title": playlist_title or "Playlist",
-                        "count": len(playlist_entries),
-                        "thumbnail": (playlist_entries[0].get("thumbnail") if playlist_entries else None)
-                        or (single_data.get("thumbnail") if single_data else None),
-                        "entries": playlist_entries,
+                        "title": info.get("title") or "Playlist",
+                        "count": len(entries),
+                        "thumbnail": _pick_thumbnail(info) or entries[0].get("thumbnail"),
+                        "entries": entries,
                     },
                     "cookies_applied": cookie_path is not None,
                 }
-            if single_data:
-                return {
-                    "type": "video",
-                    "url": url,
-                    "site_key": single_data["site_key"],
-                    "single": single_data,
-                    "playlist": None,
-                    "cookies_applied": cookie_path is not None,
-                }
 
-        info = await _run_ytdlp_json(
-            ytdlp,
-            url,
-            cookie_path,
-            flat_playlist=not force_single,
-            no_playlist=force_single,
-        )
-
-        if info.get("_type") == "playlist":
-            entries = _normalize_playlist_entries(info, url)
-            if not entries:
-                raise RuntimeError("Playlist appears empty or inaccessible.")
+            if probe_cache is not None:
+                probe_cache.put(session_id, url, info)
+            single_data = _normalize_single_video(info, url)
             return {
-                "type": "playlist",
+                "type": "video",
                 "url": url,
-                "site_key": normalize_site_key(url),
-                "single": None,
-                "playlist": {
-                    "title": info.get("title") or "Playlist",
-                    "count": len(entries),
-                    "thumbnail": _pick_thumbnail(info) or entries[0].get("thumbnail"),
-                    "entries": entries,
-                },
+                "site_key": single_data["site_key"],
+                "single": single_data,
+                "playlist": None,
                 "cookies_applied": cookie_path is not None,
             }
 
-        if probe_cache is not None:
-            probe_cache.put(session_id, url, info)
-        single_data = _normalize_single_video(info, url)
-        return {
-            "type": "video",
-            "url": url,
-            "site_key": single_data["site_key"],
-            "single": single_data,
-            "playlist": None,
-            "cookies_applied": cookie_path is not None,
-        }
+    if semaphore is not None:
+        async with semaphore:
+            return await _do_probe()
+    return await _do_probe()

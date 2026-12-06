@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import logging
 import os
 import re
+import signal
+import socket
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +57,19 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    logger.warning("Invalid boolean for %s=%r, using default %s", name, raw, default)
+    return default
+
+
 @dataclass(frozen=True)
 class AppConfig:
     port: int
@@ -75,6 +91,8 @@ class AppConfig:
     cleanup_interval_seconds: int
     session_cookie_ttl_days: int
     log_level: str
+    allow_private_urls: bool = False
+    allow_settings_update: bool = True
 
     @property
     def config_dir(self) -> Path:
@@ -99,6 +117,10 @@ class AppConfig:
     @property
     def settings_file(self) -> Path:
         return self.config_dir / "settings.json"
+
+    @property
+    def session_secret_file(self) -> Path:
+        return self.config_dir / ".session_secret"
 
     def ensure_directories(self) -> None:
         for path in (
@@ -139,6 +161,8 @@ def load_config() -> AppConfig:
         cleanup_interval_seconds=_env_int("CLEANUP_INTERVAL_SECONDS", 300, minimum=10),
         session_cookie_ttl_days=_env_int("SESSION_COOKIE_TTL_DAYS", 30, minimum=1),
         log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
+        allow_private_urls=_env_bool("ALLOW_PRIVATE_URLS", False),
+        allow_settings_update=_env_bool("ALLOW_SETTINGS_UPDATE", True),
     )
     cfg.ensure_directories()
     return cfg
@@ -208,13 +232,102 @@ def is_valid_http_url(url: str) -> bool:
     if not isinstance(url, str):
         return False
     url = url.strip()
-    if not url or len(url) > 4096:
+    if not url or len(url) > 4096 or any(ch in url for ch in "\r\n\x00"):
         return False
     try:
         parsed = urlparse(url)
     except ValueError:
         return False
     return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+
+
+def is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def validate_url_target(url: str, *, allow_private: bool = False) -> list[str]:
+    """Validate an HTTP(S) URL and, unless allow_private=True, verify all resolved IPs are public."""
+    if not is_valid_http_url(url):
+        raise ValueError("Please enter a valid HTTP or HTTPS URL.")
+    if allow_private:
+        return []
+    parsed = urlparse(url.strip())
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Please enter a valid HTTP or HTTPS URL.")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("Could not resolve URL hostname.") from exc
+    if not infos:
+        raise ValueError("Could not resolve URL hostname.")
+
+    resolved_ips: list[str] = []
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise ValueError("Disallowed URL address.") from exc
+        if not is_public_ip(ip):
+            raise ValueError("Private, loopback, or non-public URLs are blocked by server policy.")
+        if ip_str not in resolved_ips:
+            resolved_ips.append(ip_str)
+    return resolved_ips
+
+
+async def terminate_process_group(
+    proc: asyncio.subprocess.Process,
+    initial_sig: int = signal.SIGTERM,
+    grace_seconds: float = 3.0,
+) -> None:
+    """Gracefully terminate a process group, escalating SIGINT -> SIGTERM -> SIGKILL and reaping."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, initial_sig)
+    except OSError:
+        try:
+            proc.send_signal(initial_sig)
+        except OSError:
+            return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+        return
+    except asyncio.TimeoutError:
+        pass
+
+    if initial_sig != signal.SIGTERM:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+    if initial_sig != signal.SIGKILL:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:
+        pass
 
 
 def normalize_site_key(url: str) -> str:
@@ -239,10 +352,8 @@ def normalize_site_key(url: str) -> str:
         two_part = ".".join(parts[-2:])
         if two_part in SITE_ALIASES:
             return SITE_ALIASES[two_part]
-        if two_part in {"youtube.com", "vimeo.com", "twitch.tv", "tiktok.com", "soundcloud.com", "reddit.com"}:
-            return two_part
         # Handle common 2-level ccTLDs like co.uk / com.au
-        if len(parts[-1]) == 2 and parts[-2] in {"co", "com", "org", "net", "gov", "ac"} and len(parts) >= 3:
+        if len(parts[-1]) == 2 and parts[-2] in {"co", "com", "org", "net", "gov", "ac"}:
             return ".".join(parts[-3:])
         return two_part
     return host
@@ -273,9 +384,11 @@ def parse_timestamp_seconds(value: str | float | int | None) -> float | None:
 
 
 def format_timestamp(seconds: float) -> str:
-    total = max(0, int(round(seconds)))
-    h, rem = divmod(total, 3600)
+    ms = max(0, int(round(float(seconds) * 1000)))
+    total_s, rem_ms = divmod(ms, 1000)
+    h, rem = divmod(total_s, 3600)
     m, s = divmod(rem, 60)
+    frac = f".{rem_ms:03d}".rstrip("0") if rem_ms else ""
     if h > 0:
-        return f"{h:02d}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
+        return f"{h:02d}:{m:02d}:{s:02d}{frac}"
+    return f"{m:02d}:{s:02d}{frac}"

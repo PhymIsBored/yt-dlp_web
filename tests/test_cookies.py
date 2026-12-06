@@ -152,3 +152,32 @@ def test_reddit_and_x_alias_cookie_matching(tmp_path: Path):
         out = mgr.build_job_cookie_file(sid, url, tmp_path / "out")
         assert out is not None, f"Expected cookies to match {url}"
         assert "reddit_session" in out.read_text(encoding="utf-8")
+
+
+def test_cookie_security_matching_dotfiles_and_no_empty_dirs(tmp_path: Path):
+    shared_dir = tmp_path / "shared"
+    session_root = tmp_path / "sessions"
+    shared_dir.mkdir()
+    (shared_dir / "youtube.txt").write_text(SAMPLE_YT_COOKIES, encoding="utf-8")
+    (shared_dir / "cookies.txt").write_text(SAMPLE_VIMEO_COOKIES, encoding="utf-8")
+
+    mgr = CookieManager(shared_dir, session_root)
+    sid = str(uuid.uuid4())
+
+    # Read-only list & build must NOT create an empty session directory
+    mgr.list_cookies(sid)
+    mgr.build_job_cookie_file(sid, "https://example.com/video", tmp_path / "out")
+    assert not (session_root / sid).exists()
+
+    # Substring stem false positives must NOT match unrelated sites
+    assert mgr.build_job_cookie_file(sid, "https://ook.com/v", tmp_path / "out") is None
+    assert mgr.build_job_cookie_file(sid, "https://you.com/v", tmp_path / "out") is None
+    assert mgr.build_job_cookie_file(sid, "https://tub.com/v", tmp_path / "out") is None
+
+    # Dotfiles and non-.txt files rejected in toggle and delete
+    for bad in ("private:.prefs.json", "shared:.hidden.txt", "private:notes.json", "private:../x.txt"):
+        with pytest.raises(ValueError):
+            mgr.set_cookie_enabled(sid, bad, False)
+    for bad_name in (".prefs.json", "notes.json", "../x.txt"):
+        with pytest.raises(ValueError):
+            mgr.delete_private_cookie(sid, bad_name)

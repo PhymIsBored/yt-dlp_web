@@ -23,6 +23,10 @@ def test_content_disposition_unicode():
     assert 'filename*=' in hdr
     assert "UTF-8''" in hdr
 
+    sanitized = build_content_disposition('bad\r\n"\\name\x00.mp4')
+    assert "\r" not in sanitized and "\n" not in sanitized and "\x00" not in sanitized
+    assert "\\" not in sanitized.split(";")[1]
+
 
 @pytest.mark.asyncio
 async def test_stream_zip_stored_valid_archive(tmp_path: Path):
@@ -54,3 +58,29 @@ async def test_stream_zip_stored_valid_archive(tmp_path: Path):
         assert zf.read("Ümlaut Video.mp4") == payload1
         assert zf.read("Audio Track 🎵.opus") == payload2
         assert zf.read("Ümlaut Video (1).mp4") == payload3
+
+
+@pytest.mark.asyncio
+async def test_stream_file_response_no_counter_leak_if_uniterated(tmp_path: Path):
+    from starlette.requests import Request
+    from app.streaming import stream_file_response
+
+    f = tmp_path / "sample.bin"
+    f.write_bytes(b"hello world")
+    active = 0
+
+    def _start() -> None:
+        nonlocal active
+        active += 1
+
+    async def _finish(_done: bool) -> None:
+        nonlocal active
+        active -= 1
+
+    req = Request({"type": "http", "method": "GET", "headers": []})
+    resp = await stream_file_response(req, f, "sample.bin", _start, _finish)
+    # Before iterating the response body, active_transfers must remain 0 (no leak if client drops early)
+    assert active == 0
+    chunks = [chunk async for chunk in resp.body_iterator]
+    assert b"".join(chunks) == b"hello world"
+    assert active == 0

@@ -15,6 +15,8 @@ from app.config import normalize_site_key
 logger = logging.getLogger(__name__)
 
 MAX_COOKIE_FILE_BYTES = 2 * 1024 * 1024  # 2 MB
+MAX_COOKIES_PER_SESSION = 50
+MAX_COOKIE_UPLOAD_FILES = 20
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXPIRES_RE = re.compile(r"^(?:|-1|[0-9]+(?:\.[0-9]+)?)$")
@@ -122,6 +124,29 @@ def sanitize_cookie_filename(original_name: str) -> str:
     return f"{clean_stem}.txt"
 
 
+def _iter_cookie_files(directory: Path) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    try:
+        return [
+            p
+            for p in sorted(directory.iterdir(), key=lambda x: x.name.lower())
+            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() == ".txt"
+        ]
+    except OSError:
+        return []
+
+
+def _validate_cookie_filename(filename: str) -> None:
+    if (
+        not filename
+        or filename != os.path.basename(filename)
+        or filename.startswith(".")
+        or not filename.lower().endswith(".txt")
+    ):
+        raise ValueError("Invalid cookie filename.")
+
+
 class CookieManager:
     """Hybrid cookie store: shared read-only bind mount (/cookies) + private per-session uploads."""
 
@@ -130,18 +155,19 @@ class CookieManager:
         self._session_root = session_cookies_root
         self._session_root.mkdir(parents=True, exist_ok=True)
 
-    def _session_dir(self, session_id: str) -> Path:
+    def _session_dir(self, session_id: str, *, create: bool = False) -> Path:
         if not UUID_RE.fullmatch(session_id):
             raise ValueError("Invalid session ID")
         path = self._session_root / session_id
-        path.mkdir(parents=True, exist_ok=True)
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _prefs_path(self, session_id: str) -> Path:
-        return self._session_dir(session_id) / ".prefs.json"
+    def _prefs_path(self, session_id: str, *, create: bool = False) -> Path:
+        return self._session_dir(session_id, create=create) / ".prefs.json"
 
     def _load_prefs(self, session_id: str) -> dict[str, bool]:
-        path = self._prefs_path(session_id)
+        path = self._prefs_path(session_id, create=False)
         if not path.is_file():
             return {}
         try:
@@ -153,23 +179,14 @@ class CookieManager:
         return {}
 
     def _save_prefs(self, session_id: str, prefs: dict[str, bool]) -> None:
-        path = self._prefs_path(session_id)
+        path = self._prefs_path(session_id, create=True)
         tmp = path.parent / f".prefs-{uuid.uuid4().hex}.tmp"
         tmp.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
         os.replace(tmp, path)
 
     def _scan_dir(self, directory: Path, scope: str, prefs: dict[str, bool]) -> list[CookieFileInfo]:
         results: list[CookieFileInfo] = []
-        if not directory.is_dir():
-            return results
-        try:
-            paths = sorted(directory.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            return results
-
-        for path in paths:
-            if not path.is_file() or path.name.startswith(".") or path.suffix.lower() != ".txt":
-                continue
+        for path in _iter_cookie_files(directory):
             try:
                 size = path.stat().st_size
                 if size > MAX_COOKIE_FILE_BYTES:
@@ -223,8 +240,10 @@ class CookieManager:
             )
 
         filename = sanitize_cookie_filename(original_filename)
-        session_dir = self._session_dir(session_id)
+        session_dir = self._session_dir(session_id, create=True)
         target = session_dir / filename
+        if not target.is_file() and len(_iter_cookie_files(session_dir)) >= MAX_COOKIES_PER_SESSION:
+            raise ValueError(f"Maximum number of private cookie files per browser reached ({MAX_COOKIES_PER_SESSION}).")
 
         # Normalize with canonical Netscape header
         normalized_lines = ["# Netscape HTTP Cookie File"] + [e.raw_line for e in entries]
@@ -250,9 +269,9 @@ class CookieManager:
         )
 
     def delete_private_cookie(self, session_id: str, filename: str) -> bool:
-        if not filename or filename != os.path.basename(filename) or filename.startswith("."):
-            raise ValueError("Invalid cookie filename.")
-        target = self._session_dir(session_id) / filename
+        _validate_cookie_filename(filename)
+        session_dir = self._session_dir(session_id, create=False)
+        target = session_dir / filename
         if not target.is_file():
             return False
         target.unlink()
@@ -265,9 +284,10 @@ class CookieManager:
         if ":" not in cookie_id:
             raise ValueError("Invalid cookie identifier.")
         scope, filename = cookie_id.split(":", 1)
-        if scope not in {"shared", "private"} or not filename or filename != os.path.basename(filename):
+        if scope not in {"shared", "private"}:
             raise ValueError("Invalid cookie identifier.")
-        base_dir = self._shared_dir if scope == "shared" else self._session_dir(session_id)
+        _validate_cookie_filename(filename)
+        base_dir = self._shared_dir if scope == "shared" else self._session_dir(session_id, create=False)
         if not (base_dir / filename).is_file():
             return False
         prefs = self._load_prefs(session_id)
@@ -288,28 +308,23 @@ class CookieManager:
         target_site_key = normalize_site_key(target_url)
 
         # Collect candidate files: shared first, private second (so private wins on duplicates)
-        sources: list[tuple[str, Path]] = []
-        if self._shared_dir.is_dir():
-            for p in sorted(self._shared_dir.iterdir(), key=lambda x: x.name.lower()):
-                if p.is_file() and not p.name.startswith(".") and p.suffix.lower() == ".txt":
-                    if prefs.get(f"shared:{p.name}", True):
-                        sources.append(("shared", p))
-
-        session_dir = self._session_dir(session_id)
-        if session_dir.is_dir():
-            for p in sorted(session_dir.iterdir(), key=lambda x: x.name.lower()):
-                if p.is_file() and not p.name.startswith(".") and p.suffix.lower() == ".txt":
-                    if prefs.get(f"private:{p.name}", True):
-                        sources.append(("private", p))
+        sources: list[tuple[str, Path]] = [
+            ("shared", p) for p in _iter_cookie_files(self._shared_dir) if prefs.get(f"shared:{p.name}", True)
+        ]
+        session_dir = self._session_dir(session_id, create=False)
+        sources.extend(
+            ("private", p) for p in _iter_cookie_files(session_dir) if prefs.get(f"private:{p.name}", True)
+        )
 
         if not sources:
             return None
 
-        # Touch session dir mtime for stale session cleanup tracking
-        try:
-            os.utime(session_dir, None)
-        except OSError:
-            pass
+        # Touch session dir mtime for stale session cleanup tracking (only if dir already exists)
+        if session_dir.is_dir():
+            try:
+                os.utime(session_dir, None)
+            except OSError:
+                pass
 
         matched_entries: dict[tuple[str, str, str], str] = {}
         for _scope, path in sources:
@@ -328,9 +343,9 @@ class CookieManager:
                 _domain_matches_host(e.domain, target_host, target_site_key) for e in entries
             )
             if not file_matches:
-                # Also match if filename explicitly starts with target site stem (e.g. youtube.txt)
+                # Also match if filename stem exactly matches target site stem (e.g. youtube.txt -> youtube.com)
                 site_stem = target_site_key.split(".")[0]
-                if site_stem and len(site_stem) >= 3 and site_stem in path.stem.lower():
+                if site_stem and len(site_stem) >= 3 and path.stem.lower() == site_stem:
                     file_matches = True
 
             if file_matches:

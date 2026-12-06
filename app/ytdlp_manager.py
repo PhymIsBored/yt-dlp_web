@@ -7,6 +7,7 @@ import importlib.util
 import logging
 import os
 import shutil
+import signal
 import sys
 import time
 import uuid
@@ -17,7 +18,7 @@ from typing import Awaitable, Callable
 
 from croniter import croniter
 
-from app.config import AppConfig, Channel, SettingsStore
+from app.config import AppConfig, Channel, SettingsStore, terminate_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,34 @@ def should_retry_with_impersonate(error_text: str) -> bool:
     )
 
 
+def _exec_prefix_for(path: Path) -> list[str]:
+    """Return argv prefix to run a yt-dlp binary (invokes via sys.executable for Python scripts/zipapps)."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(64)
+        if head.startswith(b"#!") and b"python" in head.lower():
+            return [sys.executable, str(path)]
+    except OSError:
+        pass
+    return [str(path)]
+
+
+async def _run_short_cmd(cmd: list[str], timeout: float) -> tuple[int, bytes, bytes]:
+    """Run a subprocess in its own process group and kill + reap it cleanly on timeout or cancellation."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return proc.returncode or 0, stdout_b, stderr_b
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        await terminate_process_group(proc, signal.SIGKILL, grace_seconds=1.0)
+        raise
+
+
 class YtdlpManager:
     """Manages standalone yt-dlp zipapp binary, atomic stable/nightly switching, and cron auto-updates."""
 
@@ -54,12 +83,17 @@ class YtdlpManager:
         self._on_status_change = on_status_change
         self._lock = asyncio.Lock()
         self._updating = False
+        self._update_task: asyncio.Task | None = None
         self._cron_task: asyncio.Task | None = None
         self._effective_cron = self._validate_cron(config.update_cron)
         self._next_update_at: float | None = None
         self._fallback_binary: Path | None = None
         self._unpacked_dir: Path | None = None
         self._impersonate_supported: bool | None = None
+
+    @property
+    def is_updating(self) -> bool:
+        return self._updating or self._lock.locked()
 
     @staticmethod
     def _validate_cron(expr: str) -> str:
@@ -140,20 +174,17 @@ class YtdlpManager:
             self._impersonate_supported = False
             return False
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *self.command_prefix(),
-                "--list-impersonate-targets",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            rc, stdout_b, stderr_b = await _run_short_cmd(
+                [*self.command_prefix(), "--list-impersonate-targets"],
+                timeout=15,
             )
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15)
             output = (
                 stdout_b.decode("utf-8", errors="replace")
                 + "\n"
                 + stderr_b.decode("utf-8", errors="replace")
             )
             target_prefix = IMPERSONATE_FALLBACK_TARGET.lower()
-            supported = proc.returncode == 0 and any(
+            supported = rc == 0 and any(
                 target_prefix in line.lower() and "unavailable" not in line.lower()
                 for line in output.splitlines()
             )
@@ -169,16 +200,7 @@ class YtdlpManager:
         """Return argv prefix to execute yt-dlp fast (prefers precompiled unpacked dir over zipimport)."""
         if self._unpacked_dir and (self._unpacked_dir / "__main__.py").is_file():
             return [sys.executable, str(self._unpacked_dir)]
-        bin_path = self.binary_path
-        # Zipimport executable starts with shebang + PK zip header; invoke via sys.executable if Python script/zipapp
-        try:
-            with bin_path.open("rb") as f:
-                head = f.read(64)
-            if head.startswith(b"#!") and b"python" in head.lower():
-                return [sys.executable, str(bin_path)]
-        except OSError:
-            pass
-        return [str(bin_path)]
+        return _exec_prefix_for(self.binary_path)
 
     async def initialize(self) -> None:
         """Seed yt-dlp binary into /data/yt-dlp if needed and read its current version."""
@@ -219,17 +241,10 @@ class YtdlpManager:
         if not path.is_file():
             return None
         try:
-            with path.open("rb") as f:
-                head = f.read(64)
-            cmd = [sys.executable, str(path), "--version"] if (head.startswith(b"#!") and b"python" in head.lower()) else [str(path), "--version"]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-            if proc.returncode == 0:
-                return stdout.decode("utf-8", errors="replace").strip().splitlines()[0]
+            rc, stdout, _ = await _run_short_cmd([*_exec_prefix_for(path), "--version"], timeout=15)
+            if rc == 0:
+                lines = stdout.decode("utf-8", errors="replace").strip().splitlines()
+                return lines[0] if lines else None
         except Exception as exc:
             logger.warning("Failed reading yt-dlp version from %s: %s", path, exc)
         return None
@@ -240,6 +255,7 @@ class YtdlpManager:
             "ytdlp_channel": s.ytdlp_channel,
             "ytdlp_version": s.ytdlp_version,
             "updating": self._updating,
+            "allow_settings_update": self._config.allow_settings_update,
             "update_cron": self._effective_cron,
             "next_update_at": self._next_update_at,
             "last_update_at": s.last_update_at,
@@ -261,17 +277,31 @@ class YtdlpManager:
             except Exception:
                 logger.exception("Error broadcasting yt-dlp settings update")
 
+    def start_background_update(
+        self,
+        *,
+        channel: Channel | None = None,
+        reason: str = "manual",
+    ) -> tuple[bool, dict]:
+        """Trigger a single background update; returns (False, status) if an update is already running."""
+        if self.is_updating:
+            return False, self.get_status()
+        self._updating = True
+        task_name = "ytdlp-channel-switch" if channel else "ytdlp-manual-update"
+        self._update_task = asyncio.create_task(
+            self.update_now(channel=channel, reason=reason),
+            name=task_name,
+        )
+        return True, self.get_status()
+
     async def set_channel_and_update(self, channel: Channel) -> dict:
-        self._settings.update(ytdlp_channel=channel)
         return await self.update_now(channel=channel, reason=f"channel switch ({channel})")
 
     async def update_now(self, channel: Channel | None = None, reason: str = "manual") -> dict:
-        target_channel = channel or self._settings.get().ytdlp_channel
-
         async with self._lock:
+            target_channel = channel or self._settings.get().ytdlp_channel
             self._updating = True
             self._settings.update(
-                ytdlp_channel=target_channel,
                 last_update_status="updating",
                 last_update_message=f"Updating to {target_channel} ({reason})…",
             )
@@ -289,27 +319,16 @@ class YtdlpManager:
                 # Use "<channel>@latest" so switching from nightly back to stable downgrades cleanly,
                 # while staying up-to-date on the same channel remains a no-op.
                 update_spec = f"{target_channel}@latest"
-                with staging_path.open("rb") as f:
-                    head = f.read(64)
-                if head.startswith(b"#!") and b"python" in head.lower():
-                    cmd = [sys.executable, str(staging_path), "--update-to", update_spec]
-                else:
-                    cmd = [str(staging_path), "--update-to", update_spec]
-
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=180)
+                cmd = [*_exec_prefix_for(staging_path), "--update-to", update_spec]
+                rc, stdout_b, stderr_b = await _run_short_cmd(cmd, timeout=180)
                 output = (
                     stdout_b.decode("utf-8", errors="replace").strip()
                     + "\n"
                     + stderr_b.decode("utf-8", errors="replace").strip()
                 ).strip()
 
-                if proc.returncode != 0:
-                    raise RuntimeError(output or f"yt-dlp updater exited with code {proc.returncode}")
+                if rc != 0:
+                    raise RuntimeError(output or f"yt-dlp updater exited with code {rc}")
 
                 new_version = await self.read_version(staging_path)
                 if not new_version:
@@ -332,13 +351,13 @@ class YtdlpManager:
                 logger.info("yt-dlp update (%s) succeeded: %s (%s)", reason, new_version, target_channel)
             except Exception as exc:
                 logger.exception("yt-dlp update (%s) failed", reason)
-                staging_path.unlink(missing_ok=True)
                 self._settings.update(
                     last_update_at=time.time(),
                     last_update_status="error",
                     last_update_message=str(exc)[:300],
                 )
             finally:
+                staging_path.unlink(missing_ok=True)
                 self._updating = False
                 await self._emit_status()
 
@@ -349,12 +368,13 @@ class YtdlpManager:
             self._cron_task = asyncio.create_task(self._cron_loop(), name="ytdlp-cron-updater")
 
     async def stop_scheduler(self) -> None:
-        if self._cron_task and not self._cron_task.done():
-            self._cron_task.cancel()
-            try:
-                await self._cron_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._cron_task, self._update_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
     async def _cron_loop(self) -> None:
         while True:
@@ -363,6 +383,7 @@ class YtdlpManager:
                 itr = croniter(self._effective_cron, now_dt)
                 next_dt = itr.get_next(datetime)
                 self._next_update_at = next_dt.timestamp()
+                await self._emit_status()
                 delay = max(1.0, (next_dt - now_dt).total_seconds())
                 logger.info(
                     "Next scheduled yt-dlp update (%s): %s (in %.0fs)",

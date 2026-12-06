@@ -58,7 +58,7 @@ def test_normalize_playlist_entries_youtube_ids():
             {"webpage_url": "https://www.youtube.com/watch?v=vidB", "title": "Second"},
         ],
     }
-    entries = _normalize_playlist_entries(info, "https://www.youtube.com/playlist?list=PL1")
+    entries = _normalize_playlist_entries(info)
     assert len(entries) == 2
     assert entries[0]["url"] == "https://www.youtube.com/watch?v=vidA"
     assert entries[1]["url"] == "https://www.youtube.com/watch?v=vidB"
@@ -87,6 +87,14 @@ def test_probe_info_cache_isolation_and_filtering():
     cache.put("sess-a", "https://youtube.com/pl", {"_type": "playlist", "entries": []})
     assert cache.get("sess-a", "https://youtube.com/pl") is None
 
-    # Eviction works
+    # Eviction clears both alias URL and canonical webpage_url
     cache.evict("sess-a", "https://youtu.be/abc123")
     assert cache.get("sess-a", "https://youtu.be/abc123") is None
+    assert cache.get("sess-a", "https://www.youtube.com/watch?v=abc123") is None
+
+    # Session-wide eviction clears only the target session
+    cache.put("sess-a", "https://youtu.be/abc123", info)
+    cache.put("sess-b", "https://youtu.be/abc123", info)
+    cache.evict_session("sess-a")
+    assert cache.get("sess-a", "https://youtu.be/abc123") is None
+    assert cache.get("sess-b", "https://youtu.be/abc123") == info

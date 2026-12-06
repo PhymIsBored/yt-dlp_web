@@ -26,11 +26,13 @@ const state = {
     openClipCardId: null,
     clipDrafts: new Map(),
     pendingQueueRender: false,
+    isSubmitting: false,
     lastQueueSig: "",
     settings: {
         ytdlp_channel: "stable",
         ytdlp_version: null,
         updating: false,
+        allow_settings_update: true,
         update_cron: "0 4 * * *",
         next_update_at: null,
         last_update_at: null,
@@ -123,17 +125,6 @@ function formatDateTime(ts) {
     return new Date(ts * 1000).toLocaleString();
 }
 
-function formatTtlDuration(seconds) {
-    const secs = Number(seconds);
-    if (!Number.isFinite(secs) || secs <= 0) return "30 min";
-    const mins = Math.round(secs / 60);
-    if (mins < 60) return `${mins} min`;
-    const hours = Math.floor(mins / 60);
-    const remMins = mins % 60;
-    if (remMins === 0) return hours === 1 ? "1 hour" : `${hours} hours`;
-    return `${hours}h ${remMins}m`;
-}
-
 function formatDurationLimit(seconds) {
     const total = Math.max(0, Math.round(Number(seconds)));
     const h = Math.floor(total / 3600);
@@ -187,6 +178,51 @@ function getSelectedProbeEstimatedBytes() {
     const h = Number(resVal);
     const match = (s.resolutions || []).find((r) => r.height === h);
     return match?.estimated_size || null;
+}
+
+function buildClipTimelineEl({
+    leftPct,
+    widthPct,
+    fillEl,
+    leftText = null,
+    summaryText,
+    rightText = null,
+    trackTitle = "",
+    isTranscoding = false,
+}) {
+    const wrap = document.createElement("div");
+    wrap.className = "clip-timeline-wrap";
+
+    const track = document.createElement("div");
+    track.className = "progress-track clip-timeline-track";
+    if (trackTitle) track.title = trackTitle;
+
+    const win = document.createElement("div");
+    win.className = `clip-timeline-window${isTranscoding ? " transcoding" : ""}`;
+    win.style.left = `${leftPct}%`;
+    win.style.width = `${widthPct}%`;
+    win.appendChild(fillEl);
+    track.appendChild(win);
+
+    const labels = document.createElement("div");
+    labels.className = "clip-timeline-labels";
+    if (leftText != null) {
+        const leftLbl = document.createElement("span");
+        leftLbl.textContent = leftText;
+        labels.appendChild(leftLbl);
+    }
+    const midLbl = document.createElement("span");
+    midLbl.className = "clip-timeline-summary";
+    midLbl.textContent = summaryText;
+    labels.appendChild(midLbl);
+    if (rightText != null) {
+        const rightLbl = document.createElement("span");
+        rightLbl.textContent = rightText;
+        labels.appendChild(rightLbl);
+    }
+
+    wrap.append(track, labels);
+    return wrap;
 }
 
 function renderPreDownloadClipTimeline() {
@@ -243,33 +279,18 @@ function renderPreDownloadClipTimeline() {
     el.classList.remove("hidden");
     el.innerHTML = "";
 
-    const wrap = document.createElement("div");
-    wrap.className = "clip-timeline-wrap";
-
-    const track = document.createElement("div");
-    track.className = "progress-track clip-timeline-track";
-    const win = document.createElement("div");
-    win.className = "clip-timeline-window";
-    win.style.left = `${geom.winLeft}%`;
-    win.style.width = `${geom.winWidth}%`;
     const fill = document.createElement("div");
     fill.className = "clip-preview-window-fill";
-    win.appendChild(fill);
-    track.appendChild(win);
-
-    const labels = document.createElement("div");
-    labels.className = "clip-timeline-labels";
-    const leftLbl = document.createElement("span");
-    leftLbl.textContent = "0:00";
-    const midLbl = document.createElement("span");
-    midLbl.className = "clip-timeline-summary";
-    midLbl.textContent = summary;
-    const rightLbl = document.createElement("span");
-    rightLbl.textContent = formatDuration(dur);
-    labels.append(leftLbl, midLbl, rightLbl);
-
-    wrap.append(track, labels);
-    el.appendChild(wrap);
+    el.appendChild(
+        buildClipTimelineEl({
+            leftPct: geom.winLeft,
+            widthPct: geom.winWidth,
+            fillEl: fill,
+            leftText: "0:00",
+            summaryText: summary,
+            rightText: formatDuration(dur),
+        })
+    );
 }
 
 function isValidUrl(value) {
@@ -400,6 +421,11 @@ function setResolutionOptions(resolutions, bestVideoSize) {
     }
 }
 
+function setDrawerOpen(btnId, drawerId, open) {
+    $(btnId).classList.toggle("active", open);
+    $(drawerId).classList.toggle("hidden", !open);
+}
+
 function resetProbeUI() {
     if (state.probeAbort) {
         state.probeAbort.abort();
@@ -411,8 +437,7 @@ function resetProbeUI() {
     state.playlistScope = "single";
     if (state.liveAutoActivated) {
         state.liveAutoActivated = false;
-        $("live-drawer").classList.add("hidden");
-        $("toggle-live-btn").classList.remove("active");
+        setDrawerOpen("toggle-live-btn", "live-drawer", false);
     }
     $("probe-loading").classList.add("hidden");
     $("probe-error").classList.add("hidden");
@@ -433,21 +458,16 @@ function updateSubmitLabel() {
     const label = $("submit-btn-label");
     const url = $("url-input").value.trim();
     const valid = isValidUrl(url);
-    btn.disabled = !valid;
+    btn.disabled = state.isSubmitting || !valid;
 
     if (state.probeData && isPlaylistActive()) {
         const checked = getSelectedPlaylistEntries().length;
         label.textContent = checked > 0 ? `Download ${checked} item${checked === 1 ? "" : "s"}` : "Select videos";
-        btn.disabled = !valid || checked === 0;
+        btn.disabled = state.isSubmitting || !valid || checked === 0;
         return;
     }
 
-    const isLive = isLiveSelected();
-    if (isLive) {
-        label.textContent = "Record Live";
-    } else {
-        label.textContent = "Download";
-    }
+    label.textContent = isLiveSelected() ? "Record Live" : "Download";
 }
 
 function isPlaylistActive() {
@@ -603,10 +623,8 @@ function renderProbePreview() {
 
         // Hide clip & live drawers for full playlists
         state.liveAutoActivated = false;
-        $("clip-drawer").classList.add("hidden");
-        $("toggle-clip-btn").classList.remove("active");
-        $("live-drawer").classList.add("hidden");
-        $("toggle-live-btn").classList.remove("active");
+        setDrawerOpen("toggle-clip-btn", "clip-drawer", false);
+        setDrawerOpen("toggle-live-btn", "live-drawer", false);
 
         // Render entries list
         entriesWrap.classList.remove("hidden");
@@ -659,17 +677,14 @@ function renderProbePreview() {
         if (s.is_live) {
             liveBadge.classList.remove("hidden");
             durBadge.classList.add("hidden");
-            $("live-drawer").classList.remove("hidden");
-            $("toggle-live-btn").classList.add("active");
+            setDrawerOpen("toggle-live-btn", "live-drawer", true);
             state.liveAutoActivated = true;
-            $("clip-drawer").classList.add("hidden");
-            $("toggle-clip-btn").classList.remove("active");
+            setDrawerOpen("toggle-clip-btn", "clip-drawer", false);
         } else {
             liveBadge.classList.add("hidden");
             if (state.liveAutoActivated) {
                 state.liveAutoActivated = false;
-                $("live-drawer").classList.add("hidden");
-                $("toggle-live-btn").classList.remove("active");
+                setDrawerOpen("toggle-live-btn", "live-drawer", false);
             }
             if (s.duration) {
                 durBadge.textContent = formatDuration(s.duration);
@@ -827,7 +842,8 @@ function formatTelemetryText(job) {
         if (job.final_size) parts.push(formatBytes(job.final_size));
         if (job.filename) parts.push(job.filename);
     } else if (job.status === "downloaded") {
-        const ttlLabel = formatTtlDuration(state.settings.ready_ttl_seconds);
+        const ttlSecs = Number(state.settings.ready_ttl_seconds);
+        const ttlLabel = formatDurationLimit(Number.isFinite(ttlSecs) && ttlSecs > 0 ? ttlSecs : 1800);
         parts.push(`Saved — kept on server for ${ttlLabel} or until dismissed`);
         if (job.final_size) parts.push(formatBytes(job.final_size));
         if (job.filename) parts.push(job.filename);
@@ -835,7 +851,7 @@ function formatTelemetryText(job) {
         parts.push(
             job.resumable
                 ? "Partial file kept on server — click Resume to continue, or Dismiss to delete"
-                : "Cancelled — click Restart or Dismiss"
+                : (job.from_live ? "Cancelled — click Dismiss" : "Cancelled — click Restart or Dismiss")
         );
     }
     return parts.join(" · ");
@@ -911,14 +927,11 @@ function createJobCard(job) {
     const main = document.createElement("div");
     main.className = "job-main";
 
-    const top = document.createElement("div");
-    top.className = "job-top";
     const titleEl = document.createElement("div");
     titleEl.className = "job-title";
     titleEl.title = job.title || job.url;
     titleEl.textContent = job.title || job.url;
-    top.appendChild(titleEl);
-    main.appendChild(top);
+    main.appendChild(titleEl);
 
     // Badges
     const badges = document.createElement("div");
@@ -983,7 +996,8 @@ function createJobCard(job) {
     // Progress bar for active states (with Timeline Range Bar when downloading/cutting a partial clip)
     if (["queued", "starting", "downloading", "recording", "processing", "transcoding"].includes(job.status)) {
         const isClip = !job.is_live && (job.clip_start != null || job.clip_end != null);
-        const clipGeom = isClip ? computeClipGeometry(job.clip_start, job.clip_end, job.duration) : null;
+        const clipTotalDur = job.source_duration || job.duration;
+        const clipGeom = isClip ? computeClipGeometry(job.clip_start, job.clip_end, clipTotalDur) : null;
 
         const fill = document.createElement("div");
         fill.className = "progress-fill";
@@ -1006,58 +1020,31 @@ function createJobCard(job) {
         }
 
         if (isClip && clipGeom) {
-            const wrap = document.createElement("div");
-            wrap.className = "clip-timeline-wrap";
-
-            const track = document.createElement("div");
-            track.className = "progress-track clip-timeline-track";
             const clipRangeStr = `${formatDuration(clipGeom.start)}–${formatDuration(clipGeom.end)}`;
-            track.title = `Downloading partial clip ${clipRangeStr} (${clipGeom.pctText} of ${formatDuration(job.duration)} video)`;
-
-            const win = document.createElement("div");
-            win.className = `clip-timeline-window${job.status === "transcoding" ? " transcoding" : ""}`;
-            win.style.left = `${clipGeom.winLeft}%`;
-            win.style.width = `${clipGeom.winWidth}%`;
-            win.appendChild(fill);
-            track.appendChild(win);
-
-            const labels = document.createElement("div");
-            labels.className = "clip-timeline-labels";
-            const leftLbl = document.createElement("span");
-            leftLbl.textContent = "0:00";
-            const midLbl = document.createElement("span");
-            midLbl.className = "clip-timeline-summary";
-            midLbl.textContent = `Partial clip: ${clipRangeStr} (${clipGeom.pctText} of ${formatDuration(job.duration)})`;
-            const rightLbl = document.createElement("span");
-            rightLbl.textContent = formatDuration(job.duration);
-            labels.append(leftLbl, midLbl, rightLbl);
-
-            wrap.append(track, labels);
-            main.appendChild(wrap);
+            main.appendChild(
+                buildClipTimelineEl({
+                    leftPct: clipGeom.winLeft,
+                    widthPct: clipGeom.winWidth,
+                    fillEl: fill,
+                    leftText: "0:00",
+                    summaryText: `Partial clip: ${clipRangeStr} (${clipGeom.pctText} of ${formatDuration(clipTotalDur)})`,
+                    rightText: formatDuration(clipTotalDur),
+                    trackTitle: `Downloading partial clip ${clipRangeStr} (${clipGeom.pctText} of ${formatDuration(clipTotalDur)} video)`,
+                    isTranscoding: job.status === "transcoding",
+                })
+            );
         } else if (isClip) {
-            const wrap = document.createElement("div");
-            wrap.className = "clip-timeline-wrap";
-
-            const track = document.createElement("div");
-            track.className = "progress-track clip-timeline-track";
-            const win = document.createElement("div");
-            win.className = `clip-timeline-window${job.status === "transcoding" ? " transcoding" : ""}`;
-            win.style.left = "20%";
-            win.style.width = "60%";
-            win.appendChild(fill);
-            track.appendChild(win);
-
-            const labels = document.createElement("div");
-            labels.className = "clip-timeline-labels";
-            const midLbl = document.createElement("span");
-            midLbl.className = "clip-timeline-summary";
             const s = formatDuration(job.clip_start || 0);
             const e = job.clip_end != null ? formatDuration(job.clip_end) : "end";
-            midLbl.textContent = `Partial clip: ${s}–${e} (not downloading full video)`;
-            labels.appendChild(midLbl);
-
-            wrap.append(track, labels);
-            main.appendChild(wrap);
+            main.appendChild(
+                buildClipTimelineEl({
+                    leftPct: 20,
+                    widthPct: 60,
+                    fillEl: fill,
+                    summaryText: `Partial clip: ${s}–${e} (not downloading full video)`,
+                    isTranscoding: job.status === "transcoding",
+                })
+            );
         } else {
             const track = document.createElement("div");
             track.className = "progress-track";
@@ -1160,25 +1147,23 @@ function createJobCard(job) {
                 pop.className = "transcode-popover";
                 pop.onclick = (e) => e.stopPropagation();
 
-                const optBalanced = document.createElement("button");
-                optBalanced.type = "button";
-                optBalanced.className = "transcode-option";
-                optBalanced.innerHTML = "<strong>Balanced (HEVC + Opus)</strong><span>Max 1080p · CRF 24 · 128k Opus (from original)</span>";
-                optBalanced.onclick = () => {
-                    state.openTranscodeMenuId = null;
-                    apiAction(`/api/downloads/${job.id}/transcode`, "POST", { preset: "balanced" });
+                const makeOption = (title, desc, preset) => {
+                    const opt = document.createElement("button");
+                    opt.type = "button";
+                    opt.className = "transcode-option";
+                    opt.innerHTML = `<strong>${title}</strong><span>${desc}</span>`;
+                    opt.onclick = () => {
+                        state.openTranscodeMenuId = null;
+                        renderQueue({ force: true });
+                        apiAction(`/api/downloads/${job.id}/transcode`, "POST", { preset });
+                    };
+                    return opt;
                 };
 
-                const optCompact = document.createElement("button");
-                optCompact.type = "button";
-                optCompact.className = "transcode-option";
-                optCompact.innerHTML = "<strong>Compact (HEVC + Opus)</strong><span>Max 720p · CRF 29 · 64k Opus (from original)</span>";
-                optCompact.onclick = () => {
-                    state.openTranscodeMenuId = null;
-                    apiAction(`/api/downloads/${job.id}/transcode`, "POST", { preset: "compact" });
-                };
-
-                pop.append(optBalanced, optCompact);
+                pop.append(
+                    makeOption("Balanced (HEVC + Opus)", "Max 1080p · CRF 24 · 128k Opus (from original)", "balanced"),
+                    makeOption("Compact (HEVC + Opus)", "Max 720p · CRF 29 · 64k Opus (from original)", "compact")
+                );
                 menuWrap.appendChild(pop);
             }
             actions.appendChild(menuWrap);
@@ -1213,12 +1198,14 @@ function createJobCard(job) {
         };
         actions.appendChild(dismissBtn);
     } else if (job.status === "cancelled" || job.status === "failed") {
-        const resumeBtn = document.createElement("button");
-        resumeBtn.type = "button";
-        resumeBtn.className = "btn btn-primary btn-sm";
-        resumeBtn.textContent = job.resumable ? "Resume" : (job.status === "failed" ? "Retry" : "Restart");
-        resumeBtn.onclick = () => apiAction(`/api/downloads/${job.id}/resume`, "POST");
-        actions.appendChild(resumeBtn);
+        if (!job.from_live) {
+            const resumeBtn = document.createElement("button");
+            resumeBtn.type = "button";
+            resumeBtn.className = "btn btn-primary btn-sm";
+            resumeBtn.textContent = job.resumable ? "Resume" : (job.status === "failed" ? "Retry" : "Restart");
+            resumeBtn.onclick = () => apiAction(`/api/downloads/${job.id}/resume`, "POST");
+            actions.appendChild(resumeBtn);
+        }
 
         const dismissBtn = document.createElement("button");
         dismissBtn.type = "button";
@@ -1290,35 +1277,31 @@ function createJobCard(job) {
             }
         };
 
-        const startLbl = document.createElement("label");
-        startLbl.className = "field-compact";
-        startLbl.innerHTML = "<span>Start</span>";
-        const startIn = document.createElement("input");
-        startIn.type = "text";
-        startIn.placeholder = "00:00";
-        startIn.maxLength = 16;
-        startIn.autocomplete = "off";
-        startIn.setAttribute("autocorrect", "off");
-        startIn.setAttribute("autocapitalize", "off");
-        startIn.spellcheck = false;
-        startIn.value = draft.start;
-        startIn.oninput = () => { draft.start = startIn.value; draft.error = ""; syncExpandHint(); };
-        startLbl.appendChild(startIn);
+        const createClipTimeField = (labelText, placeholder, initialVal, onUpdate) => {
+            const lbl = document.createElement("label");
+            lbl.className = "field-compact";
+            const span = document.createElement("span");
+            span.textContent = labelText;
+            const input = document.createElement("input");
+            input.type = "text";
+            input.placeholder = placeholder;
+            input.maxLength = 16;
+            input.autocomplete = "off";
+            input.setAttribute("autocorrect", "off");
+            input.setAttribute("autocapitalize", "off");
+            input.spellcheck = false;
+            input.value = initialVal;
+            input.oninput = () => {
+                onUpdate(input.value);
+                draft.error = "";
+                syncExpandHint();
+            };
+            lbl.append(span, input);
+            return lbl;
+        };
 
-        const endLbl = document.createElement("label");
-        endLbl.className = "field-compact";
-        endLbl.innerHTML = "<span>End</span>";
-        const endIn = document.createElement("input");
-        endIn.type = "text";
-        endIn.placeholder = fullDur ? formatDuration(fullDur) : "End";
-        endIn.maxLength = 16;
-        endIn.autocomplete = "off";
-        endIn.setAttribute("autocorrect", "off");
-        endIn.setAttribute("autocapitalize", "off");
-        endIn.spellcheck = false;
-        endIn.value = draft.end;
-        endIn.oninput = () => { draft.end = endIn.value; draft.error = ""; syncExpandHint(); };
-        endLbl.appendChild(endIn);
+        const startLbl = createClipTimeField("Start", "00:00", draft.start, (v) => { draft.start = v; });
+        const endLbl = createClipTimeField("End", fullDur ? formatDuration(fullDur) : "End", draft.end, (v) => { draft.end = v; });
 
         const exactLbl = document.createElement("label");
         exactLbl.className = "checkbox-inline";
@@ -1347,6 +1330,8 @@ function createJobCard(job) {
 
         syncExpandHint();
         goBtn.onclick = async () => {
+            if (goBtn.disabled) return;
+            goBtn.disabled = true;
             draft.error = "";
             try {
                 const res = await fetch(`/api/downloads/${encodeURIComponent(job.id)}/clip`, {
@@ -1362,6 +1347,7 @@ function createJobCard(job) {
                 const data = await res.json();
                 if (!res.ok) {
                     draft.error = data.detail || "Could not create clip.";
+                    goBtn.disabled = false;
                     renderQueue({ force: true });
                     return;
                 }
@@ -1373,6 +1359,7 @@ function createJobCard(job) {
                 showToast(redownloading ? "Re-downloading expanded clip…" : "Creating clip…");
             } catch {
                 draft.error = "Network error creating clip.";
+                goBtn.disabled = false;
                 renderQueue({ force: true });
             }
         };
@@ -1580,7 +1567,7 @@ function renderQueue({ force = false } = {}) {
     }
 }
 
-async function apiAction(url, method, body = null) {
+async function apiJson(url, method, body = null, fallbackError = "Action failed.") {
     try {
         const opts = { method, headers: {} };
         if (body !== null) {
@@ -1588,13 +1575,20 @@ async function apiAction(url, method, body = null) {
             opts.body = JSON.stringify(body);
         }
         const res = await fetch(url, opts);
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            showToast(err.detail || "Action failed.");
+            showToast(data.detail || fallbackError);
+            return null;
         }
+        return data;
     } catch {
         showToast("Network error performing action.");
+        return null;
     }
+}
+
+async function apiAction(url, method, body = null) {
+    await apiJson(url, method, body);
 }
 
 // ── Settings Rendering ────────────────────────────────────────────────────
@@ -1613,9 +1607,11 @@ function renderSettings() {
         verText.textContent = s.ytdlp_version ? `${s.ytdlp_channel} · ${s.ytdlp_version}` : `yt-dlp (${s.ytdlp_channel})`;
     }
 
+    const settingsLocked = s.allow_settings_update === false;
     document.querySelectorAll("#channel-segmented [data-channel]").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.channel === s.ytdlp_channel);
-        btn.disabled = Boolean(s.updating);
+        btn.disabled = Boolean(s.updating) || settingsLocked;
+        btn.title = settingsLocked ? "Locked by server configuration (ALLOW_SETTINGS_UPDATE=false)" : "";
     });
 
     $("set-version").textContent = s.ytdlp_version || "Unknown";
@@ -1633,8 +1629,10 @@ function renderSettings() {
         msgEl.classList.add("hidden");
     }
 
-    $("update-ytdlp-now-btn").disabled = Boolean(s.updating);
-    $("update-ytdlp-now-btn").textContent = s.updating ? "Updating…" : "Check / Update now";
+    const updateBtn = $("update-ytdlp-now-btn");
+    updateBtn.disabled = Boolean(s.updating) || settingsLocked;
+    updateBtn.textContent = s.updating ? "Updating…" : (settingsLocked ? "Updates locked by server" : "Check / Update now");
+    updateBtn.title = settingsLocked ? "Locked by server configuration (ALLOW_SETTINGS_UPDATE=false)" : "";
 
     if (s.max_concurrent_downloads) {
         const liveCap = s.max_live_duration_seconds ? ` · ${formatDurationLimit(s.max_live_duration_seconds)} live cap` : "";
@@ -1705,14 +1703,18 @@ function renderCookies() {
             cb.type = "checkbox";
             cb.checked = Boolean(item.enabled);
             cb.onchange = async () => {
-                const res = await fetch(`/api/cookies/${encodeURIComponent(item.id)}`, {
-                    method: "PATCH",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ enabled: cb.checked }),
-                });
-                if (res.ok) {
-                    state.cookies = await res.json();
+                const next = cb.checked;
+                const data = await apiJson(
+                    `/api/cookies/${encodeURIComponent(item.id)}`,
+                    "PATCH",
+                    { enabled: next },
+                    "Failed to update cookie setting."
+                );
+                if (data) {
+                    state.cookies = data;
                     renderCookies();
+                } else {
+                    cb.checked = !next;
                 }
             };
             const slider = document.createElement("span");
@@ -1726,9 +1728,14 @@ function renderCookies() {
                 delBtn.className = "btn btn-danger-soft btn-sm";
                 delBtn.textContent = "Delete";
                 delBtn.onclick = async () => {
-                    const res = await fetch(`/api/cookies/${encodeURIComponent(item.filename)}`, { method: "DELETE" });
-                    if (res.ok) {
-                        state.cookies = await res.json();
+                    const data = await apiJson(
+                        `/api/cookies/${encodeURIComponent(item.filename)}`,
+                        "DELETE",
+                        null,
+                        `Failed to delete ${item.filename}.`
+                    );
+                    if (data) {
+                        state.cookies = data;
                         renderCookies();
                         showToast(`Deleted ${item.filename}`);
                     }
@@ -1818,22 +1825,30 @@ function stopSseFallback() {
     }
 }
 
+function applyQueueSnapshot(snap, { forceIfEmpty = false } = {}) {
+    const nextPlaylists = new Map();
+    const nextJobs = new Map();
+    for (const pl of snap.playlists || []) nextPlaylists.set(pl.id, pl);
+    for (const job of snap.jobs || []) nextJobs.set(job.id, job);
+    if (snap.settings) {
+        state.settings = snap.settings;
+        renderSettings();
+    }
+    const sig = queueSignature(nextJobs, nextPlaylists);
+    state.playlists = nextPlaylists;
+    state.jobs = nextJobs;
+    if (sig !== state.lastQueueSig || (forceIfEmpty && $("queue-list").children.length === 0)) {
+        renderQueue();
+    }
+}
+
 function startSseFallback() {
     if (sseFallbackTimer) return;
     sseFallbackTimer = setInterval(async () => {
         try {
             const res = await fetch("/api/queue", { cache: "no-store" });
             if (!res.ok) return;
-            const snap = await res.json();
-            const nextPlaylists = new Map();
-            const nextJobs = new Map();
-            for (const pl of snap.playlists || []) nextPlaylists.set(pl.id, pl);
-            for (const job of snap.jobs || []) nextJobs.set(job.id, job);
-            const sig = queueSignature(nextJobs, nextPlaylists);
-            if (sig === state.lastQueueSig) return;
-            state.playlists = nextPlaylists;
-            state.jobs = nextJobs;
-            renderQueue();
+            applyQueueSnapshot(await res.json());
         } catch {}
     }, 2000);
 }
@@ -1854,21 +1869,7 @@ function connectSSE() {
     };
 
     es.addEventListener("snapshot", (e) => {
-        const snap = JSON.parse(e.data);
-        const nextPlaylists = new Map();
-        const nextJobs = new Map();
-        for (const pl of snap.playlists || []) nextPlaylists.set(pl.id, pl);
-        for (const job of snap.jobs || []) nextJobs.set(job.id, job);
-        if (snap.settings) {
-            state.settings = snap.settings;
-            renderSettings();
-        }
-        const sig = queueSignature(nextJobs, nextPlaylists);
-        state.playlists = nextPlaylists;
-        state.jobs = nextJobs;
-        if (sig !== state.lastQueueSig || $("queue-list").children.length === 0) {
-            renderQueue();
-        }
+        applyQueueSnapshot(JSON.parse(e.data), { forceIfEmpty: true });
     });
 
     es.addEventListener("job_updated", (e) => {
@@ -1882,6 +1883,9 @@ function connectSSE() {
     es.addEventListener("job_removed", (e) => {
         const { id } = JSON.parse(e.data);
         state.jobs.delete(id);
+        state.clipDrafts.delete(id);
+        if (state.openClipCardId === id) state.openClipCardId = null;
+        if (state.openTranscodeMenuId === id) state.openTranscodeMenuId = null;
         renderQueue();
     });
 
@@ -1908,6 +1912,7 @@ function connectSSE() {
 
 async function handleSubmit(e) {
     e.preventDefault();
+    if (state.isSubmitting) return;
     const url = $("url-input").value.trim();
     if (!isValidUrl(url)) return;
 
@@ -1918,14 +1923,19 @@ async function handleSubmit(e) {
     const probeReadyForUrl = Boolean(state.probeData && state.lastProbedUrl === url);
     if (!probeReadyForUrl && looksLikePlaylistUrl(url)) {
         clearTimeout(state.probeDebounce);
+        state.isSubmitting = true;
         const btn = $("submit-btn");
         const label = $("submit-btn-label");
         btn.disabled = true;
         label.textContent = "Loading playlist…";
-
-        const data = await runProbe(url);
+        let data = null;
+        try {
+            data = await runProbe(url);
+        } finally {
+            state.isSubmitting = false;
+            updateSubmitLabel();
+        }
         if ($("url-input").value.trim() !== url) return;
-        updateSubmitLabel();
 
         if (data && (data.type === "playlist" || data.type === "video_in_playlist")) {
             const previewEl = $("probe-preview");
@@ -1982,6 +1992,8 @@ async function handleSubmit(e) {
         duration: !playlistActive ? state.probeData?.single?.duration || null : null,
     };
 
+    state.isSubmitting = true;
+    $("submit-btn").disabled = true;
     try {
         const res = await fetch("/api/downloads", {
             method: "POST",
@@ -2007,10 +2019,8 @@ async function handleSubmit(e) {
         $("clip-start").value = "";
         $("clip-end").value = "";
         $("clip-exact").checked = false;
-        $("clip-drawer").classList.add("hidden");
-        $("toggle-clip-btn").classList.remove("active");
-        $("live-drawer").classList.add("hidden");
-        $("toggle-live-btn").classList.remove("active");
+        setDrawerOpen("toggle-clip-btn", "clip-drawer", false);
+        setDrawerOpen("toggle-live-btn", "live-drawer", false);
         $("live-duration-select").value = "";
         $("live-custom-duration").value = "";
         $("live-custom-wrap").classList.add("hidden");
@@ -2029,6 +2039,9 @@ async function handleSubmit(e) {
     } catch (err) {
         $("form-error").textContent = err.message;
         $("form-error").classList.remove("hidden");
+    } finally {
+        state.isSubmitting = false;
+        updateSubmitLabel();
     }
 }
 
@@ -2143,11 +2156,9 @@ function setupEventListeners() {
     $("toggle-clip-btn").onclick = () => {
         if ($("toggle-clip-btn").disabled) return;
         const active = !$("toggle-clip-btn").classList.contains("active");
-        $("toggle-clip-btn").classList.toggle("active", active);
-        $("clip-drawer").classList.toggle("hidden", !active);
+        setDrawerOpen("toggle-clip-btn", "clip-drawer", active);
         if (active) {
-            $("toggle-live-btn").classList.remove("active");
-            $("live-drawer").classList.add("hidden");
+            setDrawerOpen("toggle-live-btn", "live-drawer", false);
             state.liveAutoActivated = false;
         }
         updateOptionToggles();
@@ -2157,16 +2168,10 @@ function setupEventListeners() {
     $("toggle-live-btn").onclick = () => {
         if ($("toggle-live-btn").disabled) return;
         const active = !$("toggle-live-btn").classList.contains("active");
-        $("toggle-live-btn").classList.toggle("active", active);
-        $("live-drawer").classList.toggle("hidden", !active);
-        if (state.probeData?.single?.is_live && !isPlaylistActive()) {
-            state.liveAutoActivated = active;
-        } else {
-            state.liveAutoActivated = false;
-        }
+        setDrawerOpen("toggle-live-btn", "live-drawer", active);
+        state.liveAutoActivated = Boolean(active && state.probeData?.single?.is_live && !isPlaylistActive());
         if (active) {
-            $("toggle-clip-btn").classList.remove("active");
-            $("clip-drawer").classList.add("hidden");
+            setDrawerOpen("toggle-clip-btn", "clip-drawer", false);
         }
         updateOptionToggles();
         updateSubmitLabel();
@@ -2216,22 +2221,28 @@ function setupEventListeners() {
         btn.onclick = async () => {
             const channel = btn.dataset.channel;
             if (channel === state.settings.ytdlp_channel) return;
-            const res = await fetch("/api/settings", {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ ytdlp_channel: channel }),
-            });
-            if (res.ok) {
-                state.settings = await res.json();
+            const data = await apiJson(
+                "/api/settings",
+                "PATCH",
+                { ytdlp_channel: channel },
+                "Failed to switch yt-dlp channel."
+            );
+            if (data) {
+                state.settings = data;
                 renderSettings();
                 showToast(`Switching yt-dlp to ${channel}…`);
             }
         };
     });
     $("update-ytdlp-now-btn").onclick = async () => {
-        const res = await fetch("/api/settings/update-now", { method: "POST" });
-        if (res.ok) {
-            state.settings = await res.json();
+        const data = await apiJson(
+            "/api/settings/update-now",
+            "POST",
+            null,
+            "Failed to start yt-dlp update."
+        );
+        if (data) {
+            state.settings = data;
             renderSettings();
             showToast("Checking for yt-dlp updates…");
         }

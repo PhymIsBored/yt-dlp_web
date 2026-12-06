@@ -111,3 +111,39 @@ async def test_real_hevc_opus_transcode_end_to_end(tmp_path: Path):
     assert v_stream.get("codec_tag_string") == "hvc1"
     assert a_stream["codec_name"] == "opus"
     assert len(progress_updates) >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="ffmpeg not installed")
+async def test_rotated_vertical_video_dimensions_swapped(tmp_path: Path):
+    from app.transcoder import ffprobe_media
+
+    raw = tmp_path / "raw.mp4"
+    src = tmp_path / "rotated.mp4"
+    gen = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc=duration=1:size=640x360:rate=15",
+        "-c:v", "mpeg4",
+        str(raw),
+    )
+    assert await gen.wait() == 0
+    rot = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-display_rotation", "90", "-i", str(raw), "-c", "copy",
+        str(src),
+    )
+    assert await rot.wait() == 0
+    probe = await ffprobe_media(src)
+    assert probe.width == 360 and probe.height == 640
+
+
+@pytest.mark.asyncio
+async def test_ffprobe_media_missing_binary_returns_empty_probe(tmp_path: Path, monkeypatch):
+    from app.transcoder import ffprobe_media
+
+    async def _raise_not_found(*_args, **_kwargs):
+        raise FileNotFoundError("ffprobe not found")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _raise_not_found)
+    probe = await ffprobe_media(tmp_path / "missing.mp4")
+    assert probe == MediaProbe(duration=None, width=None, height=None, has_audio=True)

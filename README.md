@@ -13,7 +13,7 @@ A lightweight, self-hosted Docker web frontend for `yt-dlp` built with FastAPI, 
 - **Server-Side HEVC + Opus Transcoding**: Shrink large videos directly on the server before or after downloading—with two pure-CPU modern presets (always encoding from the preserved original to prevent generational quality loss):
   - **HEVC Balanced**: `libx265` CRF 24, `hvc1`, max 1080p, `libopus` 128k (`.mp4`)
   - **HEVC Compact**: `libx265` CRF 29, `hvc1`, max 720p, `libopus` 64k (`.mp4`)
-- **Resumable Cancellations**: Cancelling preserves `.part` files so clicking **Resume** continues from where it stopped; dismissing or reloading cleans up partial files automatically.
+- **Resumable Cancellations**: Cancelling preserves `.part` files so clicking **Resume** continues from where it stopped; dismissing or stale TTL expiration (`CANCELLED_TTL_SECONDS`) cleans up partial files automatically.
 - **Smart Retention & Cleanup**: Completed files (including the original when transcoded) remain available across page refreshes for re-downloading, re-transcoding, or clipping until you manually dismiss them or the stale TTL (`READY_TTL_SECONDS`, default 30 min) expires.
 - **Automated `yt-dlp` Updates (`stable` / `nightly`)**: Switch channels live in Settings or update on a configurable 5-field cron schedule (`YTDLP_UPDATE_CRON`, default daily at `04:00`) using atomic binary replacement without interrupting running downloads.
 - **Hybrid Cookies**: Bind-mount shared read-only `*.txt` Netscape cookie files into `/cookies`, and/or upload private per-browser cookie files via the UI with built-in export instructions.
@@ -58,6 +58,8 @@ Then open `http://localhost:5000` (or your LAN host IP).
 | `ACTIVE_TTL_SECONDS` | `21600` | Failsafe max age for stuck active jobs (6 h) |
 | `CLEANUP_INTERVAL_SECONDS` | `300` | Stale cleanup interval (5 min) |
 | `SESSION_COOKIE_TTL_DAYS` | `30` | Expiration for unused private session cookie folders |
+| `ALLOW_PRIVATE_URLS` | `false` | Set `true` to allow probing/downloading URLs that resolve to private/LAN/loopback IPs |
+| `ALLOW_SETTINGS_UPDATE` | `true` | Set `false` to prevent browsers from changing the `yt-dlp` release channel or triggering manual updates |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 
 ## Development & Tests

@@ -4,7 +4,6 @@ import asyncio
 import logging
 import shutil
 import time
-from pathlib import Path
 
 from app.config import AppConfig
 from app.cookies import CookieManager
@@ -55,13 +54,10 @@ class CleanupWorker:
                 continue
             age = now - job.updated_at
 
-            if job.status == "ready" and age > self._config.ready_ttl_seconds:
+            if job.status in {"ready", "downloaded"} and age > self._config.ready_ttl_seconds:
                 await self._queue.expire_job(job)
                 expired_jobs += 1
             elif job.status in {"cancelled", "failed"} and age > self._config.cancelled_ttl_seconds:
-                await self._queue.expire_job(job)
-                expired_jobs += 1
-            elif job.status == "downloaded" and age > self._config.ready_ttl_seconds:
                 await self._queue.expire_job(job)
                 expired_jobs += 1
             elif job.status in {"queued", "starting", "downloading", "recording", "processing", "transcoding"} and age > self._config.active_ttl_seconds:
@@ -87,14 +83,16 @@ class CleanupWorker:
                 except OSError:
                     pass
 
-        # Sweep stale probe temp files
+        # Sweep stale probe/job temp files (protecting any actively referenced per-job files)
         tmp_dir = self._config.tmp_dir
+        active_tmp = self._queue.active_tmp_names()
+        tmp_ttl = max(3600, self._config.active_ttl_seconds)
         if tmp_dir.is_dir():
             for entry in list(tmp_dir.iterdir()):
-                if entry.name in {"cache", "deno"}:
+                if entry.name in {"cache", "deno"} or entry.name in active_tmp:
                     continue
                 try:
-                    if now - entry.stat().st_mtime > 3600:
+                    if now - entry.stat().st_mtime > tmp_ttl:
                         if entry.is_dir():
                             shutil.rmtree(entry)
                         else:

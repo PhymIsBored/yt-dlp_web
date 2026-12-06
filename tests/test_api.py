@@ -11,6 +11,12 @@ from app.main import create_app
 from app.models import DownloadJob, PlaylistGroup
 
 
+def _sid(client: TestClient) -> str:
+    raw = client.cookies.get("ytdlp_session")
+    assert raw and "." in raw
+    return raw.rsplit(".", 1)[0]
+
+
 def test_session_isolation_and_safe_download_deletion(test_config):
     app = create_app(test_config)
     with TestClient(app) as client_a:
@@ -19,8 +25,8 @@ def test_session_isolation_and_safe_download_deletion(test_config):
         r_a = client_a.get("/api/queue")
         r_b = client_b.get("/api/queue")
         assert r_a.status_code == 200 and r_b.status_code == 200
-        sid_a = client_a.cookies.get("ytdlp_session")
-        sid_b = client_b.cookies.get("ytdlp_session")
+        sid_a = _sid(client_a)
+        sid_b = _sid(client_b)
         assert sid_a and sid_b and sid_a != sid_b
 
         # Seed a ready job for Session A
@@ -86,7 +92,7 @@ def test_cancelled_resumable_and_reload_cleanup(test_config):
     app = create_app(test_config)
     with TestClient(app) as client:
         client.get("/api/queue")
-        sid = client.cookies.get("ytdlp_session")
+        sid = _sid(client)
         qm = app.state.queue_manager
 
         # Seed one cancelled job with .part file and one ready job
@@ -130,7 +136,7 @@ def test_playlist_zip_download_and_deletion(test_config):
     app = create_app(test_config)
     with TestClient(app) as client:
         client.get("/api/queue")
-        sid = client.cookies.get("ytdlp_session")
+        sid = _sid(client)
         qm = app.state.queue_manager
 
         gid = "pl-group-1"
@@ -186,7 +192,7 @@ def test_cleanup_worker_expires_stale_and_orphans(test_config):
     app = create_app(test_config)
     with TestClient(app) as client:
         client.get("/api/queue")
-        sid = client.cookies.get("ytdlp_session")
+        sid = _sid(client)
         qm = app.state.queue_manager
         cw = app.state.cleanup_worker
 
@@ -277,7 +283,7 @@ def test_post_transcode_cancel_restores_original_ready(test_config):
     app = create_app(test_config)
     with TestClient(app) as client:
         client.get("/api/queue")
-        sid = client.cookies.get("ytdlp_session")
+        sid = _sid(client)
         qm = app.state.queue_manager
 
         # Occupy the single transcode slot with a dummy placeholder so our job stays queued in transcode_queue
@@ -390,7 +396,7 @@ def test_retranscode_preserves_original_and_local_clip(test_config):
     app = create_app(test_config)
     with TestClient(app) as client:
         client.get("/api/queue")
-        sid = client.cookies.get("ytdlp_session")
+        sid = _sid(client)
         qm = app.state.queue_manager
 
         job = DownloadJob(
@@ -498,15 +504,23 @@ def test_retranscode_preserves_original_and_local_clip(test_config):
         assert client.get(f"/api/downloads/{clip_id}/file").status_code == 200
 
 
-def test_expanding_existing_clip_redownloads_and_smaller_trims_locally(test_config):
+def test_expanding_existing_clip_redownloads_and_smaller_trims_locally(test_config, monkeypatch):
     import json
     import os
     import shutil
+    import socket
     import stat
     import subprocess
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         return
+
+    # Deterministic offline DNS resolution for fake public URLs in this test
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+    )
 
     # Fake yt-dlp records invocations and produces a file whenever re-download is triggered
     invocations_log = test_config.data_dir / "ytdlp_invocations.jsonl"
@@ -525,7 +539,7 @@ with open({str(invocations_log)!r}, "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 out_arg = sys.argv[sys.argv.index("-o") + 1]
 out_dir = Path(out_arg).parent
-print("YTDLP_META\\tDemo Podcast\\tNA\\t600\\tFalse", flush=True)
+print('YTDLP_META {{"title":"Demo Podcast","thumbnail":null,"duration":600,"is_live":false}}', flush=True)
 (out_dir / "Demo Podcast [abc].mp4").write_bytes(b"REDOWNLOADED_CLIP_DATA" * 64)
 """,
         encoding="utf-8",
@@ -535,7 +549,7 @@ print("YTDLP_META\\tDemo Podcast\\tNA\\t600\\tFalse", flush=True)
     app = create_app(test_config)
     with TestClient(app) as client:
         client.get("/api/queue")
-        sid = client.cookies.get("ytdlp_session")
+        sid = _sid(client)
         qm = app.state.queue_manager
 
         # Seed a completed 5s partial clip representing 01:00–01:05 of a 10:00 (600s) video
@@ -701,7 +715,14 @@ print("YTDLP_META\\tDemo Podcast\\tNA\\t600\\tFalse", flush=True)
         assert lc3.status_code == 400
 
 
-def test_livestream_duration_clamping_and_clip_ignored(test_config):
+def test_livestream_duration_clamping_and_clip_ignored(test_config, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+    )
     app = create_app(test_config)
     with TestClient(app) as client:
         # /api/settings exposes the configured MAX_LIVE_DURATION_SECONDS limit
@@ -831,3 +852,204 @@ def test_uvicorn_sigterm_exits_fast_with_open_sse(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_security_hardening_ssrf_xss_csrf_sessions_and_limits(test_config, monkeypatch):
+    import asyncio
+    import http.server
+    import threading
+    from dataclasses import replace
+
+    import app.main as main_mod
+
+    # Local HTTP test server serving SVG, PNG, and a redirect to loopback
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            if self.path == "/evil.svg":
+                body = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/ok.png":
+                body = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png; charset=binary")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/redir-private":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:5000/api/health")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        app = create_app(test_config)
+        with TestClient(app) as client:
+            # 1. Unsigned / tampered session cookies are rejected and replaced with a signed cookie (SEC-5)
+            forged = "11111111-1111-4111-8111-111111111111"
+            r = client.get("/api/queue", headers={"Cookie": f"ytdlp_session={forged}"})
+            assert r.status_code == 200
+            issued = r.cookies.get("ytdlp_session")
+            assert issued and issued != forged and "." in issued
+            assert issued.rsplit(".", 1)[0] != forged
+            sid = issued.rsplit(".", 1)[0]
+
+            # 2. GET /api/cookies does NOT create empty session directories on disk (SEC-3)
+            assert client.get("/api/cookies").status_code == 200
+            assert not (test_config.session_cookies_dir / sid).exists()
+
+            # 3. Cross-origin & malformed Origin/Host CSRF blocked with 403 (never 500) (SEC-4, SEC-9)
+            for bad_headers in (
+                {"Origin": "https://evil.example"},
+                {"Sec-Fetch-Site": "cross-site"},
+                {"Origin": "http://example.com:99999"},
+                {"Origin": "http://[::1"},
+                {"Origin": "http://testserver.local", "Host": "attacker@testserver.local"},
+                {"Origin": "http://testserver.local", "Host": "bad:99999"},
+            ):
+                assert (
+                    client.post("/api/settings/update-now", headers=bad_headers).status_code == 403
+                ), bad_headers
+
+            # 4. SSRF blocked on /api/probe and /api/downloads by default (SEC-2)
+            for bad_url in (
+                "http://127.0.0.1:8080/video.mp4",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://192.168.1.10/cam.m3u8",
+                "http://[::1]:5000/api/health",
+                "http://[::ffff:127.0.0.1]/secret",
+                "http://224.0.0.1/stream",
+            ):
+                assert client.post("/api/probe", json={"url": bad_url}).status_code == 400, bad_url
+                assert client.post("/api/downloads", json={"url": bad_url}).status_code == 400, bad_url
+
+            # 5. Thumbnail proxy blocks SVG XSS, blocks redirect to private IP, and sets nosniff + CSP (SEC-1, SEC-2)
+            orig_validate = main_mod.validate_url_target
+
+            def _mock_validate(url: str, *, allow_private: bool = False):
+                if url.startswith(f"http://cdn.public.test:{port}/"):
+                    return ["127.0.0.1"]
+                return orig_validate(url, allow_private=allow_private)
+
+            monkeypatch.setattr(main_mod, "validate_url_target", _mock_validate)
+
+            svg_res = client.get("/api/thumbnail", params={"url": f"http://cdn.public.test:{port}/evil.svg"})
+            assert svg_res.status_code == 400
+
+            redir_res = client.get("/api/thumbnail", params={"url": f"http://cdn.public.test:{port}/redir-private"})
+            assert redir_res.status_code == 400
+
+            png_res = client.get("/api/thumbnail", params={"url": f"http://cdn.public.test:{port}/ok.png"})
+            assert png_res.status_code == 200
+            assert png_res.headers["content-type"].startswith("image/png")
+            assert png_res.headers["x-content-type-options"] == "nosniff"
+            assert "sandbox" in png_res.headers["content-security-policy"]
+
+            # 6. Cookie mutations invalidate session ProbeInfoCache (BUG-5)
+            app.state.probe_cache.put(
+                sid,
+                "https://youtube.com/watch?v=age1",
+                {"webpage_url": "https://youtube.com/watch?v=age1", "formats": [{"url": "https://cdn/v.mp4"}]},
+            )
+            assert app.state.probe_cache.get(sid, "https://youtube.com/watch?v=age1") is not None
+            up = client.post(
+                "/api/cookies/upload",
+                files=[("files", ("yt.txt", b".youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tok\n", "text/plain"))],
+            )
+            assert up.status_code == 200
+            assert app.state.probe_cache.get(sid, "https://youtube.com/watch?v=age1") is None
+
+            # 7. Concurrent update returns 409 (SEC-4)
+            app.state.ytdlp_manager._updating = True
+            assert client.post("/api/settings/update-now").status_code == 409
+            assert client.patch("/api/settings", json={"ytdlp_channel": "nightly"}).status_code == 409
+            app.state.ytdlp_manager._updating = False
+
+            # 8. from_live cancelled clip cannot be retried via yt-dlp (BUG-1), active_transfers protected (BUG-3)
+            qm = app.state.queue_manager
+            live_clip = DownloadJob(
+                id="live-clip-fail",
+                session_id=sid,
+                url="https://twitch.tv/live",
+                site_key="twitch.tv",
+                status="cancelled",
+                from_live=True,
+                clip_start=10.0,
+                clip_end=20.0,
+            )
+            busy_done = DownloadJob(
+                id="busy-downloaded",
+                session_id=sid,
+                url="https://example.com/v",
+                site_key="example.com",
+                status="downloaded",
+                filename="v.mp4",
+                active_transfers=1,
+            )
+            qm._jobs[live_clip.id] = live_clip
+            qm._jobs[busy_done.id] = busy_done
+            assert client.post(f"/api/downloads/{live_clip.id}/resume").status_code == 409
+            clean = client.post("/api/session/cleanup-ephemeral")
+            assert clean.status_code == 200
+            assert clean.json()["removed"] == 1  # live_clip removed, busy_done preserved!
+            assert busy_done.id in qm._jobs
+
+            # 9. Active tmp file protected during CleanupWorker sweep (BUG-4)
+            import os
+
+            active_tmp = test_config.tmp_dir / ".cookies-active.txt"
+            active_tmp.write_text("active", encoding="utf-8")
+            old_ts = time.time() - 100_000
+            os.utime(active_tmp, (old_ts, old_ts))
+            qm._active_tmp_names.add(active_tmp.name)
+            asyncio.run(app.state.cleanup_worker.cleanup_once())
+            assert active_tmp.is_file()
+            qm._active_tmp_names.discard(active_tmp.name)
+
+        # 10. ALLOW_SETTINGS_UPDATE=false blocks PATCH /api/settings and POST /api/settings/update-now,
+        #     and ALLOW_PRIVATE_URLS=true permits private targets
+        locked_cfg = replace(test_config, allow_settings_update=False, allow_private_urls=True)
+        app2 = create_app(locked_cfg)
+        with TestClient(app2) as client2:
+            assert client2.get("/api/settings").json()["allow_settings_update"] is False
+            assert client2.patch("/api/settings", json={"ytdlp_channel": "nightly"}).status_code == 403
+            assert client2.post("/api/settings/update-now").status_code == 403
+
+            async def _noop():
+                return None
+
+            app2.state.queue_manager._schedule_downloads = _noop  # type: ignore[method-assign]
+            lan_res = client2.post("/api/downloads", json={"url": "http://192.168.1.50:8096/video.mp4"})
+            assert lan_res.status_code == 201
+
+            # 11. Malformed playlist entry index and boolean duration handled cleanly without orphan group (BUG-14)
+            pl_res = client2.post(
+                "/api/downloads",
+                json={
+                    "url": "http://192.168.1.50/pl",
+                    "download_playlist": True,
+                    "playlist_title": "Test PL",
+                    "playlist_entries": [
+                        {"url": "http://192.168.1.50/v1", "index": "bad", "duration": True, "title": "V1"},
+                    ],
+                },
+            )
+            assert pl_res.status_code == 201
+            assert pl_res.json()["jobs"][0]["playlist_index"] == 1
+            assert pl_res.json()["jobs"][0]["duration"] is None
+    finally:
+        server.shutdown()
+        server.server_close()

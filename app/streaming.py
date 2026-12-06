@@ -22,10 +22,17 @@ ZIP64_LIMIT = 0xFFFFFFFF
 
 
 def build_content_disposition(filename: str) -> str:
-    ascii_fallback = filename.encode("ascii", "ignore").decode("ascii").replace('"', "'").strip()
+    clean_name = re.sub(r"[\x00-\x1f\x7f]+", "", filename)
+    ascii_fallback = (
+        clean_name.encode("ascii", "ignore")
+        .decode("ascii")
+        .replace('"', "'")
+        .replace("\\", "_")
+        .strip()
+    )
     if not ascii_fallback:
         ascii_fallback = "download"
-    encoded = quote(filename, safe="")
+    encoded = quote(clean_name or "download", safe="")
     return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
@@ -99,11 +106,12 @@ async def stream_file_response(
     headers["Content-Length"] = str(content_length)
     should_delete_on_eof = (status_code == 200) or (file_size > 0 and end == file_size - 1)
 
-    on_start()
-
     async def _file_iterator() -> AsyncIterator[bytes]:
         completed_all_bytes = False
+        started = False
         try:
+            on_start()
+            started = True
             with filepath.open("rb") as fh:
                 if start > 0:
                     fh.seek(start)
@@ -120,7 +128,8 @@ async def stream_file_response(
         except (asyncio.CancelledError, GeneratorExit):
             raise
         finally:
-            await on_finish(completed_all_bytes and should_delete_on_eof)
+            if started:
+                await on_finish(completed_all_bytes and should_delete_on_eof)
 
     return StreamingResponse(
         _file_iterator(),
@@ -171,7 +180,7 @@ async def stream_zip_stored(files: list[tuple[Path, str]]) -> AsyncIterator[byte
         version_needed = 45 if (use_zip64_sizes or offset >= ZIP64_LIMIT) else 20
 
         local_header_offset = offset
-        lfh_extra = struct.pack("<HHQQ", 0x0001, 16, 0, 0) if use_zip64_sizes else b""
+        lfh_extra = struct.pack("<HHQQ", 0x0001, 16, file_size, file_size) if use_zip64_sizes else b""
 
         # Local File Header (CRC & sizes = 0 because Data Descriptor bit 0x08 is set)
         lfh = struct.pack(
@@ -306,18 +315,20 @@ async def stream_playlist_zip_response(
     on_start: Callable[[], None],
     on_finish: Callable[[bool], Awaitable[None]],
 ) -> StreamingResponse:
-    on_start()
-
     async def _wrapper() -> AsyncIterator[bytes]:
         completed = False
+        started = False
         try:
+            on_start()
+            started = True
             async for chunk in stream_zip_stored(files):
                 yield chunk
             completed = True
         except (asyncio.CancelledError, GeneratorExit):
             raise
         finally:
-            await on_finish(completed)
+            if started:
+                await on_finish(completed)
 
     return StreamingResponse(
         _wrapper(),

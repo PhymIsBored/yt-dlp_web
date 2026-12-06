@@ -23,10 +23,16 @@ def test_normalize_site_key():
 
 
 def test_parse_timestamp_seconds():
+    from app.config import format_timestamp
+
     assert parse_timestamp_seconds("90") == 90.0
     assert parse_timestamp_seconds("01:30") == 90.0
     assert parse_timestamp_seconds("1:02:03.5") == 3723.5
     assert parse_timestamp_seconds("") is None
+    assert format_timestamp(80.0) == "01:20"
+    assert format_timestamp(10.1) == "00:10.1"
+    assert format_timestamp(10.4) == "00:10.4"
+    assert format_timestamp(3723.5) == "01:02:03.5"
     with pytest.raises(ValueError):
         parse_timestamp_seconds("01:99")
     with pytest.raises(ValueError):
@@ -103,6 +109,7 @@ def test_build_ytdlp_command_variants(test_config, tmp_path: Path):
     assert "--force-keyframes-at-cuts" in cmd
     assert "--merge-output-format" in cmd and "mp4" in cmd
     assert "--cookies" in cmd
+    assert cmd[-2:] == ["--", clip_job.url]
 
     # 2. Livestream with DVR
     live_job = DownloadJob(
@@ -188,7 +195,7 @@ out_arg = sys.argv[sys.argv.index("-o") + 1]
 out_dir = Path(out_arg).parent
 print("[youtube] Downloading webpage", flush=True)
 print("[youtube] Solving JS challenges using deno", flush=True)
-print("YTDLP_META\\tBig Video\\tNA\\t100\\tFalse", flush=True)
+print('YTDLP_META {"title":"Big Video","thumbnail":null,"duration":100,"is_live":false}', flush=True)
 print("1: YTDLP_PROG\\tdownloading\\t200000000\\t600000000\\tNA\\t20000000\\t20\\t10\\t30\\t10", flush=True)
 print("2: YTDLP_PROG\\tdownloading\\t50000000\\t100000000\\tNA\\t5000000\\t10\\t5\\t10\\t10", flush=True)
 time.sleep(0.3)
@@ -233,7 +240,7 @@ import sys, time
 from pathlib import Path
 out_arg = sys.argv[sys.argv.index("-o") + 1]
 out_dir = Path(out_arg).parent
-print("YTDLP_META\\tHLS Movie\\tNA\\t100\\tFalse", flush=True)
+print('YTDLP_META {"title":"HLS Movie","thumbnail":null,"duration":100,"is_live":false}', flush=True)
 sys.stderr.write("  Duration: 00:01:40.00, start: 0.000000\\n")
 sys.stderr.write("frame=  100 fps=50 size=  10240KiB time=00:00:25.00 bitrate=3355.0kbits/s speed=4.0x\\r")
 sys.stderr.flush()
@@ -329,7 +336,7 @@ import sys, time
 from pathlib import Path
 out_arg = sys.argv[sys.argv.index("-o") + 1]
 out_dir = Path(out_arg).parent
-print("YTDLP_META\\tLong Video\\tNA\\t600\\tFalse", flush=True)
+print('YTDLP_META {"title":"Long Video","thumbnail":null,"duration":600,"is_live":false}', flush=True)
 sys.stderr.write("frame=  450 fps=60 size=   5120KiB time=00:00:15.00 bitrate=2796.0kbits/s speed=2.0x\\r")
 sys.stderr.flush()
 time.sleep(0.35)
@@ -380,7 +387,7 @@ import sys, time
 from pathlib import Path
 out_arg = sys.argv[sys.argv.index("-o") + 1]
 out_dir = Path(out_arg).parent
-print("YTDLP_META\\tLong DASH\\tNA\\t600\\tFalse", flush=True)
+print('YTDLP_META {"title":"Long DASH","thumbnail":null,"duration":600,"is_live":false}', flush=True)
 print("YTDLP_PROG\\tdownloading\\t20000000\\t400000000\\tNA\\t5000000\\t76\\tNA\\tNA\\t4", flush=True)
 time.sleep(0.3)
 (out_dir / "Long DASH [c2].mp4").write_bytes(b"D" * 1024)

@@ -32,13 +32,13 @@ class ProbeRequest(BaseModel):
 class CreateDownloadRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=4096)
     mode: MediaMode = "video"
-    resolution: str = "best"  # "best" or numeric height like "1080", "720"
+    resolution: str = Field(default="best", max_length=16)  # "best" or numeric height like "1080", "720"
     video_container: VideoContainer = "best"
     audio_format: AudioFormat = "opus"
     transcode_preset: TranscodePreset = "none"
     # Optional clip / partial download
-    clip_start: str | None = None
-    clip_end: str | None = None
+    clip_start: str | None = Field(default=None, max_length=32)
+    clip_end: str | None = Field(default=None, max_length=32)
     exact_cut: bool = False
     # Livestream options
     is_live: bool = False
@@ -46,11 +46,11 @@ class CreateDownloadRequest(BaseModel):
     max_duration_seconds: int | None = Field(default=None, ge=10)
     # Playlist options
     download_playlist: bool = False
-    playlist_title: str | None = None
-    playlist_entries: list[dict] | None = None  # optional [{url, title, thumbnail, duration, index}]
+    playlist_title: str | None = Field(default=None, max_length=300)
+    playlist_entries: list[dict] | None = Field(default=None, max_length=250)  # optional [{url, title, thumbnail, duration, index}]
     # Optional pre-probed metadata to show immediately in queue
-    title: str | None = None
-    thumbnail: str | None = None
+    title: str | None = Field(default=None, max_length=500)
+    thumbnail: str | None = Field(default=None, max_length=2048)
     duration: float | None = None
 
 
@@ -59,8 +59,8 @@ class TranscodeRequest(BaseModel):
 
 
 class ClipJobRequest(BaseModel):
-    clip_start: str | None = None
-    clip_end: str | None = None
+    clip_start: str | None = Field(default=None, max_length=32)
+    clip_end: str | None = Field(default=None, max_length=32)
     exact_cut: bool = False
     source_variant: Literal["current", "original"] = "current"
 

@@ -27,18 +27,25 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Fetch the official standalone yt-dlp zipimport executable (bundles yt-dlp-ejs)
+# Fetch the official standalone yt-dlp zipimport executable and verify its SHA-256 checksum
 RUN mkdir -p /opt/yt-dlp /data /downloads /cookies \
-    && python3 -c "import urllib.request; urllib.request.urlretrieve('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp', '/opt/yt-dlp/yt-dlp')" \
+    && python3 -c "import hashlib, urllib.request; \
+base = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download'; \
+urllib.request.urlretrieve(f'{base}/yt-dlp', '/opt/yt-dlp/yt-dlp'); \
+sums = urllib.request.urlopen(f'{base}/SHA2-256SUMS', timeout=30).read().decode(); \
+expected = next(line.split()[0] for line in sums.splitlines() if len(line.split()) >= 2 and line.split()[1] == 'yt-dlp'); \
+actual = hashlib.sha256(open('/opt/yt-dlp/yt-dlp', 'rb').read()).hexdigest(); \
+assert actual == expected, f'yt-dlp checksum mismatch: {actual} != {expected}'" \
     && chmod 755 /opt/yt-dlp/yt-dlp \
     && /opt/yt-dlp/yt-dlp --version
 
 COPY app ./app
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh \
+    && chmod -R a+rX /app /opt/yt-dlp \
     && groupadd -g 1000 appuser \
     && useradd -u 1000 -g 1000 -m -s /bin/sh appuser \
-    && chown -R 1000:1000 /app /data /downloads /opt/yt-dlp
+    && chown -R 1000:1000 /data /downloads
 
 EXPOSE 5000
 
