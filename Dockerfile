@@ -35,22 +35,16 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Fetch standalone yt-dlp zipimport executable from a single resolved release tag and verify its SHA-256 checksum
 RUN mkdir -p /opt/yt-dlp /data /downloads /cookies \
-    && python3 -c "import hashlib, os, urllib.request; \
+    && python3 -c "import hashlib, os, pathlib, urllib.request; \
 ver = os.environ.get('YTDLP_VERSION', 'latest').strip() or 'latest'; \
-if ver == 'latest': \
-    with urllib.request.urlopen('https://github.com/yt-dlp/yt-dlp/releases/latest', timeout=30) as r: \
-        tag = r.geturl().rstrip('/').split('/')[-1]; \
-else: \
-    tag = ver; \
+tag = urllib.request.urlopen('https://github.com/yt-dlp/yt-dlp/releases/latest', timeout=30).geturl().rstrip('/').split('/')[-1] if ver == 'latest' else ver; \
 base = f'https://github.com/yt-dlp/yt-dlp/releases/download/{tag}'; \
-with urllib.request.urlopen(f'{base}/SHA2-256SUMS', timeout=30) as r: \
-    sums = r.read().decode('utf-8'); \
+sums = urllib.request.urlopen(f'{base}/SHA2-256SUMS', timeout=30).read().decode('utf-8'); \
 expected = next(line.split()[0] for line in sums.splitlines() if len(line.split()) >= 2 and line.split()[1] == 'yt-dlp'); \
-with urllib.request.urlopen(f'{base}/yt-dlp', timeout=60) as r: \
-    data = r.read(); \
+data = urllib.request.urlopen(f'{base}/yt-dlp', timeout=60).read(); \
 actual = hashlib.sha256(data).hexdigest(); \
 assert actual == expected, f'yt-dlp checksum mismatch for {tag}: {actual} != {expected}'; \
-open('/opt/yt-dlp/yt-dlp', 'wb').write(data)" \
+pathlib.Path('/opt/yt-dlp/yt-dlp').write_bytes(data)" \
     && chmod 755 /opt/yt-dlp/yt-dlp \
     && /opt/yt-dlp/yt-dlp --version
 
