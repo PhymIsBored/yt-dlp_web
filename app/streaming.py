@@ -5,10 +5,11 @@ import logging
 import mimetypes
 import re
 import struct
+import threading
 import time
 import zlib
 from pathlib import Path
-from typing import AsyncIterator, Awaitable, Callable
+from typing import AsyncIterator, Awaitable, BinaryIO, Callable
 from urllib.parse import quote
 
 from fastapi import Request
@@ -19,6 +20,19 @@ logger = logging.getLogger(__name__)
 CHUNK_SIZE = 65536
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 ZIP64_LIMIT = 0xFFFFFFFF
+
+_DOWNLOAD_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+}
+
+
+def safe_download_media_type(filename: str) -> str:
+    """Return a safe passive media type (video/*, audio/*, application/zip) or application/octet-stream."""
+    guessed = (mimetypes.guess_type(filename)[0] or "").lower()
+    if guessed.startswith(("video/", "audio/")) or guessed == "application/zip":
+        return guessed
+    return "application/octet-stream"
 
 
 def build_content_disposition(filename: str) -> str:
@@ -62,6 +76,65 @@ def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | Non
     return start, end
 
 
+class _ThreadSafeAsyncFile:
+    """Offloads open/seek/read/close to worker threads with a lock so cancellation never closes during read()."""
+
+    def __init__(self, filepath: Path, start: int = 0) -> None:
+        self._filepath = filepath
+        self._start = start
+        self._lock = threading.Lock()
+        self._fh: BinaryIO | None = None
+        self._closed = False
+
+    def _open_sync(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            fh = self._filepath.open("rb")
+            try:
+                if self._start > 0:
+                    fh.seek(self._start)
+            except BaseException:
+                fh.close()
+                raise
+            self._fh = fh
+
+    def _read_sync(self, size: int) -> bytes:
+        with self._lock:
+            if self._closed or self._fh is None:
+                return b""
+            return self._fh.read(size)
+
+    def _close_sync(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                finally:
+                    self._fh = None
+
+    async def open(self) -> None:
+        await asyncio.to_thread(self._open_sync)
+
+    async def read(self, size: int) -> bytes:
+        return await asyncio.to_thread(self._read_sync, size)
+
+    async def close(self) -> None:
+        try:
+            await asyncio.shield(asyncio.to_thread(self._close_sync))
+        except asyncio.CancelledError:
+            # Ensure handle still closes in a background thread after any in-flight read finishes
+            asyncio.get_running_loop().run_in_executor(None, self._close_sync)
+            raise
+
+    def close_soon(self) -> None:
+        try:
+            asyncio.get_running_loop().run_in_executor(None, self._close_sync)
+        except RuntimeError:
+            self._close_sync()
+
+
 async def stream_file_response(
     request: Request,
     filepath: Path,
@@ -70,12 +143,14 @@ async def stream_file_response(
     on_finish: Callable[[bool], Awaitable[None]],
 ) -> Response:
     """Stream a file safely with Range + HEAD support; calls on_finish(completed_full) after transfer ends."""
-    file_size = filepath.stat().st_size
-    media_type = mimetypes.guess_type(download_name)[0] or "application/octet-stream"
+    stat_res = await asyncio.to_thread(filepath.stat)
+    file_size = stat_res.st_size
+    media_type = safe_download_media_type(download_name)
     base_headers = {
         "Content-Disposition": build_content_disposition(download_name),
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",
+        **_DOWNLOAD_SECURITY_HEADERS,
     }
 
     if request.method == "HEAD":
@@ -96,7 +171,7 @@ async def stream_file_response(
         if parsed is None:
             return Response(
                 status_code=416,
-                headers={"Content-Range": f"bytes */{file_size}"},
+                headers={"Content-Range": f"bytes */{file_size}", **_DOWNLOAD_SECURITY_HEADERS},
             )
         start, end = parsed
         status_code = 206
@@ -104,32 +179,42 @@ async def stream_file_response(
 
     content_length = max(0, end - start + 1) if file_size > 0 else 0
     headers["Content-Length"] = str(content_length)
-    should_delete_on_eof = (status_code == 200) or (file_size > 0 and end == file_size - 1)
+    is_full_download = (status_code == 200) or (file_size > 0 and start == 0 and end == file_size - 1)
 
     async def _file_iterator() -> AsyncIterator[bytes]:
         completed_all_bytes = False
         started = False
+        reader = _ThreadSafeAsyncFile(filepath, start=start)
         try:
             on_start()
             started = True
-            with filepath.open("rb") as fh:
-                if start > 0:
-                    fh.seek(start)
-                remaining = content_length
-                while remaining > 0:
-                    to_read = min(CHUNK_SIZE, remaining)
-                    chunk = await asyncio.to_thread(fh.read, to_read)
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
-                if remaining == 0:
-                    completed_all_bytes = True
-        except (asyncio.CancelledError, GeneratorExit):
+            await reader.open()
+            remaining = content_length
+            while remaining > 0:
+                to_read = min(CHUNK_SIZE, remaining)
+                chunk = await reader.read(to_read)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+            if remaining == 0:
+                completed_all_bytes = True
+        except FileNotFoundError:
+            logger.warning("Download file vanished during stream start: %s", filepath.name)
+            return
+        except GeneratorExit:
+            reader.close_soon()
+            raise
+        except asyncio.CancelledError:
+            reader.close_soon()
             raise
         finally:
+            try:
+                await reader.close()
+            except asyncio.CancelledError:
+                pass
             if started:
-                await on_finish(completed_all_bytes and should_delete_on_eof)
+                await asyncio.shield(on_finish(completed_all_bytes and is_full_download))
 
     return StreamingResponse(
         _file_iterator(),
@@ -147,20 +232,36 @@ def _dos_datetime(timestamp: float) -> tuple[int, int]:
     return dos_time, dos_date
 
 
+def _sanitize_arcname(raw_name: str, fallback: str) -> str:
+    clean = re.sub(r"[\x00-\x1f\x7f]+", "", raw_name)
+    clean = clean.replace("/", "_").replace("\\", "_").strip()
+    if not clean or clean in {".", ".."} or all(ch == "." for ch in clean):
+        clean = fallback.replace("/", "_").replace("\\", "_").strip()
+    if not clean or clean in {".", ".."} or all(ch == "." for ch in clean):
+        clean = "file"
+    return clean
+
+
 def _dedupe_arcnames(items: list[tuple[Path, str]]) -> list[tuple[Path, str]]:
-    seen: dict[str, int] = {}
+    seen: set[str] = set()
     result: list[tuple[Path, str]] = []
     for path, name in items:
-        clean = name.replace("/", "_").replace("\\", "_").strip() or path.name
-        key = clean.lower()
-        count = seen.get(key, 0)
-        if count == 0:
-            seen[key] = 1
+        clean = _sanitize_arcname(name, path.name)
+        if clean.lower() not in seen:
+            seen.add(clean.lower())
             result.append((path, clean))
-        else:
-            seen[key] = count + 1
-            p = Path(clean)
-            result.append((path, f"{p.stem} ({count}){p.suffix}"))
+            continue
+        p = Path(clean)
+        stem = p.stem or "file"
+        suffix = p.suffix
+        counter = 1
+        while True:
+            candidate = f"{stem} ({counter}){suffix}"
+            if candidate.lower() not in seen:
+                seen.add(candidate.lower())
+                result.append((path, candidate))
+                break
+            counter += 1
     return result
 
 
@@ -171,7 +272,7 @@ async def stream_zip_stored(files: list[tuple[Path, str]]) -> AsyncIterator[byte
     offset = 0
 
     for filepath, arcname in entries:
-        stat = filepath.stat()
+        stat = await asyncio.to_thread(filepath.stat)
         file_size = stat.st_size
         dos_time, dos_date = _dos_datetime(stat.st_mtime)
         name_bytes = arcname.encode("utf-8")
@@ -203,15 +304,25 @@ async def stream_zip_stored(files: list[tuple[Path, str]]) -> AsyncIterator[byte
 
         crc = 0
         written = 0
-        with filepath.open("rb") as fh:
+        reader = _ThreadSafeAsyncFile(filepath, start=0)
+        try:
+            await reader.open()
             while True:
-                data = await asyncio.to_thread(fh.read, CHUNK_SIZE)
+                data = await reader.read(CHUNK_SIZE)
                 if not data:
                     break
                 crc = zlib.crc32(data, crc) & 0xFFFFFFFF
                 written += len(data)
                 offset += len(data)
                 yield data
+        except (asyncio.CancelledError, GeneratorExit):
+            reader.close_soon()
+            raise
+        finally:
+            try:
+                await reader.close()
+            except asyncio.CancelledError:
+                pass
 
         if use_zip64_sizes:
             dd = struct.pack("<IIQQ", 0x08074B50, crc, written, written)
@@ -324,11 +435,14 @@ async def stream_playlist_zip_response(
             async for chunk in stream_zip_stored(files):
                 yield chunk
             completed = True
+        except FileNotFoundError:
+            logger.warning("Playlist file vanished while streaming ZIP %s", zip_filename)
+            return
         except (asyncio.CancelledError, GeneratorExit):
             raise
         finally:
             if started:
-                await on_finish(completed)
+                await asyncio.shield(on_finish(completed))
 
     return StreamingResponse(
         _wrapper(),
@@ -337,5 +451,6 @@ async def stream_playlist_zip_response(
         headers={
             "Content-Disposition": build_content_disposition(zip_filename),
             "Cache-Control": "no-store",
+            **_DOWNLOAD_SECURITY_HEADERS,
         },
     )

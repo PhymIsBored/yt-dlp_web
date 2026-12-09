@@ -80,7 +80,7 @@ def test_session_isolation_and_safe_download_deletion(test_config):
         assert again_res.content == payload
         assert job.status == "downloaded"
 
-        # Page reload cleanup removes downloaded item AND deletes its directory from disk
+        # Bulk ephemeral cleanup removes downloaded item AND deletes its directory from disk
         clean_res = client_a.post("/api/session/cleanup-ephemeral")
         assert clean_res.status_code == 200
         assert clean_res.json()["removed"] == 1
@@ -122,7 +122,7 @@ def test_cancelled_resumable_and_reload_cleanup(test_config):
         r_dir.mkdir(parents=True)
         (r_dir / "keep.mp4").write_bytes(b"0123456789")
 
-        # Reload triggers ephemeral cleanup -> cancelled + .part removed, ready preserved!
+        # Bulk ephemeral cleanup -> cancelled + .part removed, ready preserved!
         res = client.post("/api/session/cleanup-ephemeral")
         assert res.status_code == 200
         assert res.json()["removed"] == 1
@@ -241,9 +241,35 @@ def test_cleanup_worker_expires_stale_and_orphans(test_config):
 def test_thumbnail_ssrf_blocked(test_config):
     app = create_app(test_config)
     with TestClient(app) as client:
-        assert client.get("/api/thumbnail", params={"url": "http://127.0.0.1:5000/api/health"}).status_code == 400
-        assert client.get("/api/thumbnail", params={"url": "http://169.254.169.254/latest/meta-data/"}).status_code == 400
-        assert client.get("/api/thumbnail", params={"url": "file:///etc/passwd"}).status_code == 400
+        # 1. Unsigned / unauthenticated thumbnail requests are rejected with 403 (prevents open proxy)
+        assert client.get("/api/thumbnail", params={"url": "http://127.0.0.1:5000/api/health"}).status_code == 403
+        assert client.get("/api/thumbnail", params={"url": "https://example.com/pic.png"}).status_code == 403
+
+        # Obtain a valid session and sign test URLs to verify SSRF/port defenses even with valid signatures
+        client.get("/api/queue")
+        sid = _sid(client)
+        signer = app.state.thumbnail_signer
+
+        for bad_url in (
+            "http://127.0.0.1:5000/api/health",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[64:ff9b::127.0.0.1]/secret",
+            "http://[64:ff9b:1::1]/secret",
+            "http://93.184.216.34:8080/img.png",  # disallowed non-80/443 port
+            "http://93.184.216.34:0/img.png",
+            "file:///etc/passwd",
+        ):
+            signed_path = signer.sign_url(sid, bad_url)
+            res = client.get(signed_path)
+            assert res.status_code == 400, (bad_url, res.status_code, res.text)
+            # Generic error only — never leak socket/port-scan oracle details
+            assert res.json()["detail"] == "Unable to fetch thumbnail."
+
+        # Cross-session replay of another session's signature is rejected with 403
+        client_other = TestClient(app)
+        client_other.get("/api/queue")
+        res_replay = client_other.get(signer.sign_url(sid, "https://example.com/pic.png"))
+        assert res_replay.status_code == 403
 
 
 def test_cookies_api_endpoints(test_config):
@@ -882,6 +908,13 @@ def test_security_hardening_ssrf_xss_csrf_sessions_and_limits(test_config, monke
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif self.path == "/spoof.png":
+                body = b"<html><script>alert(1)</script></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             elif self.path == "/redir-private":
                 self.send_response(302)
                 self.send_header("Location", "http://127.0.0.1:5000/api/health")
@@ -911,9 +944,10 @@ def test_security_hardening_ssrf_xss_csrf_sessions_and_limits(test_config, monke
             assert client.get("/api/cookies").status_code == 200
             assert not (test_config.session_cookies_dir / sid).exists()
 
-            # 3. Cross-origin & malformed Origin/Host CSRF blocked with 403 (never 500) (SEC-4, SEC-9)
+            # 3. Cross-origin, cross-scheme & malformed Origin/Host CSRF blocked with 403 (never 500)
             for bad_headers in (
                 {"Origin": "https://evil.example"},
+                {"Origin": "https://testserver"},  # cross-scheme against http://testserver
                 {"Sec-Fetch-Site": "cross-site"},
                 {"Origin": "http://example.com:99999"},
                 {"Origin": "http://[::1"},
@@ -924,39 +958,56 @@ def test_security_hardening_ssrf_xss_csrf_sessions_and_limits(test_config, monke
                     client.post("/api/settings/update-now", headers=bad_headers).status_code == 403
                 ), bad_headers
 
-            # 4. SSRF blocked on /api/probe and /api/downloads by default (SEC-2)
+            # 4. SSRF, NAT64 IPv6, port 0, invalid port, and embedded credentials blocked by default
             for bad_url in (
                 "http://127.0.0.1:8080/video.mp4",
                 "http://169.254.169.254/latest/meta-data/",
                 "http://192.168.1.10/cam.m3u8",
                 "http://[::1]:5000/api/health",
                 "http://[::ffff:127.0.0.1]/secret",
+                "http://[64:ff9b::127.0.0.1]/secret",
+                "http://[64:ff9b:1::1]/secret",
                 "http://224.0.0.1/stream",
+                "http://93.184.216.34:0/video.mp4",
+                "http://93.184.216.34:99999/video.mp4",
+                "http://user:pass@93.184.216.34/video.mp4",
             ):
                 assert client.post("/api/probe", json={"url": bad_url}).status_code == 400, bad_url
                 assert client.post("/api/downloads", json={"url": bad_url}).status_code == 400, bad_url
 
-            # 5. Thumbnail proxy blocks SVG XSS, blocks redirect to private IP, and sets nosniff + CSP (SEC-1, SEC-2)
+            # 5. Thumbnail proxy requires signature, blocks SVG/magic-byte spoof/redirect/bad port, sets nosniff + sandbox CSP
             orig_validate = main_mod.validate_url_target
+            signer = app.state.thumbnail_signer
 
-            def _mock_validate(url: str, *, allow_private: bool = False):
+            def _mock_validate(url: str, *, allow_private: bool = False, allowed_ports=None):
                 if url.startswith(f"http://cdn.public.test:{port}/"):
+                    if allowed_ports is not None and port not in allowed_ports:
+                        raise ValueError("Disallowed URL port.")
                     return ["127.0.0.1"]
-                return orig_validate(url, allow_private=allow_private)
+                return orig_validate(url, allow_private=allow_private, allowed_ports=allowed_ports)
 
             monkeypatch.setattr(main_mod, "validate_url_target", _mock_validate)
 
-            svg_res = client.get("/api/thumbnail", params={"url": f"http://cdn.public.test:{port}/evil.svg"})
+            # Without relaxing ALLOWED_THUMBNAIL_PORTS, non-80/443 port is rejected even when signed
+            assert client.get(signer.sign_url(sid, f"http://cdn.public.test:{port}/ok.png")).status_code == 400
+
+            monkeypatch.setattr(main_mod, "ALLOWED_THUMBNAIL_PORTS", frozenset({80, 443, port}))
+
+            svg_res = client.get(signer.sign_url(sid, f"http://cdn.public.test:{port}/evil.svg"))
             assert svg_res.status_code == 400
 
-            redir_res = client.get("/api/thumbnail", params={"url": f"http://cdn.public.test:{port}/redir-private"})
+            spoof_res = client.get(signer.sign_url(sid, f"http://cdn.public.test:{port}/spoof.png"))
+            assert spoof_res.status_code == 400
+
+            redir_res = client.get(signer.sign_url(sid, f"http://cdn.public.test:{port}/redir-private"))
             assert redir_res.status_code == 400
 
-            png_res = client.get("/api/thumbnail", params={"url": f"http://cdn.public.test:{port}/ok.png"})
+            png_res = client.get(signer.sign_url(sid, f"http://cdn.public.test:{port}/ok.png"))
             assert png_res.status_code == 200
             assert png_res.headers["content-type"].startswith("image/png")
             assert png_res.headers["x-content-type-options"] == "nosniff"
             assert "sandbox" in png_res.headers["content-security-policy"]
+            assert "private" in png_res.headers["cache-control"]
 
             # 6. Cookie mutations invalidate session ProbeInfoCache (BUG-5)
             app.state.probe_cache.put(
@@ -1053,3 +1104,420 @@ def test_security_hardening_ssrf_xss_csrf_sessions_and_limits(test_config, monke
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_security_headers_mime_host_body_limit_and_resume_ssrf(test_config, monkeypatch):
+    import socket
+    import stat
+    from dataclasses import replace
+
+    cfg = replace(test_config, allowed_hosts=("testserver",))
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # 1. Session secret created with strict 0o600 permissions
+        assert stat.S_IMODE(cfg.session_secret_file.stat().st_mode) == 0o600
+
+        # 2. Strict security headers on HTML, static, and API responses (no unsafe-inline CSP)
+        idx = client.get("/")
+        assert idx.status_code == 200
+        assert idx.headers["x-content-type-options"] == "nosniff"
+        assert idx.headers["x-frame-options"] == "DENY"
+        assert idx.headers["referrer-policy"] == "no-referrer"
+        assert "script-src 'self'" in idx.headers["content-security-policy"]
+        assert "unsafe-inline" not in idx.headers["content-security-policy"]
+        assert "frame-ancestors 'none'" in idx.headers["content-security-policy"]
+        assert "<script src=\"/static/theme-init.js\"></script>" in idx.text
+
+        # 3. ALLOWED_HOSTS blocks mismatched/DNS-rebound Host headers, but permits loopback GET /api/health
+        rebind = client.get("/api/health", headers={"Host": "rebind.evil.example"})
+        assert rebind.status_code == 400
+        assert client.get("/api/health", headers={"Host": "127.0.0.1:5000"}).status_code == 200
+        assert client.get("/api/health", headers={"Host": "[::1]:5000"}).status_code == 200
+        assert client.get("/api/queue", headers={"Host": "127.0.0.1:5000"}).status_code == 400
+
+        # 4. Request body size limit enforces 413 (both Content-Length and chunked) and 400 on negative Content-Length
+        assert client.post(
+            "/api/probe", content=b"{}", headers={"Content-Type": "application/json", "Content-Length": "-5"}
+        ).status_code == 400
+
+        big_body = '{"url": "https://example.com/' + ("a" * (1_100_000)) + '"}'
+        too_big = client.post("/api/probe", content=big_body, headers={"Content-Type": "application/json"})
+        assert too_big.status_code == 413
+
+        def _chunked_big_body():
+            yield b'{"url":"https://example.com/'
+            for _ in range(18):
+                yield b"a" * 65536
+            yield b'"}'
+
+        too_big_chunked = client.post(
+            "/api/probe",
+            content=_chunked_big_body(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert too_big_chunked.status_code == 413
+
+        # 5. Active MIME files (.html/.svg) downloaded via /file get application/octet-stream + nosniff + sandbox CSP
+        sid = _sid(client)
+        qm = app.state.queue_manager
+        for name in ("payload.html", "vector.svg"):
+            job = DownloadJob(
+                id=f"mime-{name}",
+                session_id=sid,
+                url="https://example.com/x",
+                site_key="example.com",
+                status="ready",
+                filename=name,
+                final_size=32,
+            )
+            qm._jobs[job.id] = job
+            d = qm.job_dir(job.id)
+            d.mkdir(parents=True)
+            (d / name).write_bytes(b"<html><script>alert(1)</script></html>")
+
+            dl = client.get(f"/api/downloads/{job.id}/file")
+            assert dl.status_code == 200
+            assert dl.headers["content-type"].startswith("application/octet-stream")
+            assert dl.headers["x-content-type-options"] == "nosniff"
+            assert "sandbox" in dl.headers["content-security-policy"]
+
+        # 6. download_playlist=True without playlist_entries returns 400 (no silent single-video fallback)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+        )
+        no_entries = client.post("/api/downloads", json={"url": "https://example.com/pl", "download_playlist": True})
+        assert no_entries.status_code == 400
+
+        # 7. Client-forged thumbnail URL in POST /api/downloads is NOT blindly signed into thumbnail_proxy
+        async def _noop():
+            return None
+
+        qm._schedule_downloads = _noop  # type: ignore[method-assign]
+        forged_dl = client.post(
+            "/api/downloads",
+            json={"url": "https://example.com/v", "thumbnail": "https://attacker.example/huge.png"},
+        )
+        assert forged_dl.status_code == 201
+        assert forged_dl.json()["jobs"][0]["thumbnail_proxy"] is None
+
+        # 8. resume_job re-validates SSRF target (rejects a previously queued private URL)
+        priv_job = DownloadJob(
+            id="resume-ssrf",
+            session_id=sid,
+            url="http://127.0.0.1:8080/secret.mp4",
+            site_key="127.0.0.1",
+            status="cancelled",
+        )
+        qm._jobs[priv_job.id] = priv_job
+        assert client.post(f"/api/downloads/{priv_job.id}/resume").status_code == 409
+
+        # 9. Bulk cleanup-ephemeral?include_failed=true removes failed + cancelled + downloaded in one call
+        fail_job = DownloadJob(id="bulk-fail", session_id=sid, url="https://example.com/f", site_key="example.com", status="failed")
+        qm._jobs[fail_job.id] = fail_job
+        bulk = client.post("/api/session/cleanup-ephemeral", params={"include_failed": "true"})
+        assert bulk.status_code == 200
+        assert bulk.json()["removed"] >= 2
+        assert "bulk-fail" not in qm._jobs
+
+
+def test_egress_proxy_blocks_redirect_ssrf_and_pins_public_ips(monkeypatch):
+    import asyncio
+    import base64
+    import http.server
+    import threading
+
+    import app.egress_proxy as egress_mod
+    from app.config import validate_url_target_async as real_validate_async
+    from app.egress_proxy import ValidatingEgressProxy
+
+    class _OriginHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            if self.path == "/secret":
+                self.send_response(200)
+                self.send_header("Content-Length", "6")
+                self.end_headers()
+                self.wfile.write(b"SECRET")
+            elif self.path == "/ok":
+                self.send_response(200)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+                self.wfile.write(b"HELLO_WORLD")
+            elif self.path == "/redir-private":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{origin_port}/secret")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
+    origin_port = origin.server_address[1]
+    t = threading.Thread(target=origin.serve_forever, daemon=True)
+    t.start()
+
+    async def _run():
+        # Start a local streaming TCP server that sends 6 chunks spaced 0.12s apart (0.72s total)
+        # while the client sends 0 bytes after its initial 2-byte trigger, exceeding idle_timeout=0.35s.
+        client_eof_seen = False
+
+        async def _stream_origin(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            nonlocal client_eof_seen
+            try:
+                trig = await asyncio.wait_for(r.readexactly(2), timeout=3.0)
+                assert trig == b"GO"
+                for idx in range(6):
+                    await asyncio.sleep(0.12)
+                    # Verify client did NOT prematurely send TCP FIN due to unidirectional idle timeout!
+                    if r.at_eof():
+                        client_eof_seen = True
+                        return
+                    w.write(f"CHUNK{idx}\n".encode("ascii"))
+                    await w.drain()
+            finally:
+                w.close()
+
+        stream_srv = await asyncio.start_server(_stream_origin, "127.0.0.1", 0)
+        stream_port = int(stream_srv.sockets[0].getsockname()[1])
+
+        proxy = ValidatingEgressProxy(idle_timeout=0.35)
+        await proxy.start()
+        assert proxy.port is not None
+        auth_val = "Basic " + base64.b64encode(f"ytdlp:{proxy.token}".encode("ascii")).decode("ascii")
+
+        # Allow synthetic 'public.test' to resolve to our local test servers while keeping real 127.0.0.1 blocked!
+        async def _mock_validate(url: str, *, allow_private: bool = False, allowed_ports=None, timeout=8.0):
+            if "://public.test:" in url:
+                return ["127.0.0.1"]
+            return await real_validate_async(url, allow_private=allow_private, allowed_ports=allowed_ports, timeout=timeout)
+
+        orig_connect_pinned = proxy._connect_pinned
+
+        async def _test_connect_pinned(ips: list[str], port: int):
+            if ips == ["127.0.0.1"] and port in {origin_port, stream_port}:
+                return await asyncio.open_connection("127.0.0.1", port)
+            return await orig_connect_pinned(ips, port)
+
+        monkeypatch.setattr(egress_mod, "validate_url_target_async", _mock_validate)
+        proxy._connect_pinned = _test_connect_pinned  # type: ignore[method-assign]
+
+        async def _send_raw(req_bytes: bytes) -> bytes:
+            r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+            w.write(req_bytes)
+            await w.drain()
+            resp = await asyncio.wait_for(r.read(), timeout=5.0)
+            w.close()
+            return resp
+
+        try:
+            # 1. Missing Proxy-Authorization -> 407 Proxy Authentication Required
+            resp_noauth = await _send_raw(
+                f"GET http://127.0.0.1:{origin_port}/secret HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n".encode()
+            )
+            assert resp_noauth.startswith(b"HTTP/1.1 407")
+
+            # 2. Authenticated plain HTTP to loopback -> 403 Forbidden
+            resp_http = await _send_raw(
+                (
+                    f"GET http://127.0.0.1:{origin_port}/secret HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{origin_port}\r\n"
+                    f"Proxy-Authorization: {auth_val}\r\n\r\n"
+                ).encode()
+            )
+            assert resp_http.startswith(b"HTTP/1.1 403")
+            assert b"SECRET" not in resp_http
+
+            # 3. Authenticated CONNECT to loopback and NAT64 IPv6 -> 403 Forbidden
+            for target in (f"127.0.0.1:{origin_port}", "[64:ff9b::127.0.0.1]:443", "169.254.169.254:80"):
+                resp_conn = await _send_raw(
+                    f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {auth_val}\r\n\r\n".encode()
+                )
+                assert resp_conn.startswith(b"HTTP/1.1 403"), (target, resp_conn)
+
+            # 4. Happy-path plain HTTP GET through proxy to allowed public.test origin
+            resp_ok = await _send_raw(
+                (
+                    f"GET http://public.test:{origin_port}/ok HTTP/1.1\r\n"
+                    f"Host: public.test:{origin_port}\r\n"
+                    f"Proxy-Authorization: {auth_val}\r\n\r\n"
+                ).encode()
+            )
+            assert resp_ok.startswith(b"HTTP/1.1 200")
+            assert resp_ok.endswith(b"HELLO_WORLD")
+
+            # 5. End-to-end 302 redirect SSRF: proxy returns 302 without following, and following Location is 403
+            resp_redir = await _send_raw(
+                (
+                    f"GET http://public.test:{origin_port}/redir-private HTTP/1.1\r\n"
+                    f"Host: public.test:{origin_port}\r\n"
+                    f"Proxy-Authorization: {auth_val}\r\n\r\n"
+                ).encode()
+            )
+            assert resp_redir.startswith(b"HTTP/1.1 302")
+            loc_line = next(ln for ln in resp_redir.decode("latin-1").split("\r\n") if ln.lower().startswith("location:"))
+            redirect_target = loc_line.split(":", 1)[1].strip()
+            resp_hop2 = await _send_raw(
+                (
+                    f"GET {redirect_target} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{origin_port}\r\n"
+                    f"Proxy-Authorization: {auth_val}\r\n\r\n"
+                ).encode()
+            )
+            assert resp_hop2.startswith(b"HTTP/1.1 403")
+            assert b"SECRET" not in resp_hop2
+
+            # 6. Happy-path CONNECT bidirectional tunnel surviving > idle_timeout (0.72s > 0.35s) of unidirectional download
+            r, w = await asyncio.open_connection("127.0.0.1", proxy.port)
+            try:
+                w.write(
+                    (
+                        f"CONNECT public.test:{stream_port} HTTP/1.1\r\n"
+                        f"Host: public.test:{stream_port}\r\n"
+                        f"Proxy-Authorization: {auth_val}\r\n\r\n"
+                    ).encode()
+                )
+                await w.drain()
+                head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=3.0)
+                assert head.startswith(b"HTTP/1.1 200")
+                w.write(b"GO")
+                await w.drain()
+                received = await asyncio.wait_for(r.read(), timeout=5.0)
+                assert received == b"".join(f"CHUNK{i}\n".encode("ascii") for i in range(6))
+                assert client_eof_seen is False
+            finally:
+                w.close()
+        finally:
+            await proxy.stop()
+            stream_srv.close()
+            await stream_srv.wait_closed()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        origin.shutdown()
+        origin.server_close()
+
+
+def test_sanitize_error_text_and_ip_suffix_edge_cases():
+    import ipaddress
+
+    from app.config import is_public_ip, is_public_suffix, sanitize_error_text
+
+    # Preserves external URLs whose paths happen to include /downloads/, /app/, /data/, /tmp/, /cookies/
+    ext = "ERROR: Unable to download https://example.com/downloads/video.mp4 or https://site.org/app/watch?v=1"
+    assert sanitize_error_text(ext) == ext
+
+    # Redacts standalone container paths and internal proxy credentials
+    dirty = (
+        "ERROR: failed reading '/data/tmp/.cookies-abc.txt' and /downloads/job1/file.mp4 "
+        "via http://ytdlp:deadbeef1234@127.0.0.1:45678"
+    )
+    clean = sanitize_error_text(dirty, extra_redactions=("deadbeef1234",))
+    assert "deadbeef1234" not in clean
+    assert "/data/tmp" not in clean
+    assert "/downloads/job1" not in clean
+    assert "<internal-proxy>" in clean
+    assert "<internal-path>" in clean
+
+    # Scoped IPv6 link-local & arbitrary 2-letter ccTLD public suffix checks
+    assert is_public_ip(ipaddress.ip_address("fe80::1%eth0")) is False
+    assert is_public_suffix("co.xy") is True
+    assert is_public_suffix("example.co.xy") is False
+
+
+def test_zip_cancel_no_leak_and_suffix_range_status(test_config):
+    import asyncio
+
+    app = create_app(test_config)
+    with TestClient(app) as client:
+        client.get("/api/queue")
+        sid = _sid(client)
+        qm = app.state.queue_manager
+
+        # 1. Suffix Range (bytes=-8) must NOT prematurely mark job as 'downloaded'
+        job = DownloadJob(
+            id="suffix-job",
+            session_id=sid,
+            url="https://example.com/v",
+            site_key="example.com",
+            status="ready",
+            filename="video.mp4",
+            final_size=64,
+        )
+        qm._jobs[job.id] = job
+        d = qm.job_dir(job.id)
+        d.mkdir(parents=True)
+        (d / "video.mp4").write_bytes(b"0123456789abcdef" * 4)
+
+        tail = client.get(f"/api/downloads/{job.id}/file", headers={"Range": "bytes=-8"})
+        assert tail.status_code == 206
+        assert len(tail.content) == 8
+        assert job.status == "ready"  # still ready, NOT prematurely 'downloaded'
+
+        # 2. Playlist ZIP _on_finish decrements active_transfers on ALL jobs even if mark_downloaded is cancelled
+        gid = "zip-cancel-grp"
+        qm._playlist_groups[gid] = PlaylistGroup(id=gid, session_id=sid, title="ZipTest", url="https://example.com/pl")
+        jobs = []
+        for i in (1, 2, 3):
+            j = DownloadJob(
+                id=f"zc-{i}",
+                session_id=sid,
+                url=f"https://example.com/{i}",
+                site_key="example.com",
+                playlist_group_id=gid,
+                playlist_index=i,
+                status="ready",
+                filename=f"t{i}.mp4",
+                final_size=16,
+            )
+            qm._jobs[j.id] = j
+            jd = qm.job_dir(j.id)
+            jd.mkdir(parents=True)
+            (jd / j.filename).write_bytes(b"A" * 16)
+            jobs.append(j)
+
+        orig_mark = qm.mark_downloaded
+
+        async def _cancel_on_first(j):
+            raise asyncio.CancelledError()
+
+        qm.mark_downloaded = _cancel_on_first  # type: ignore[method-assign]
+        try:
+            with client.stream("GET", f"/api/playlists/{gid}/zip") as resp:
+                assert resp.status_code == 200
+                assert resp.headers["x-content-type-options"] == "nosniff"
+                assert "sandbox" in resp.headers["content-security-policy"]
+                try:
+                    resp.read()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            qm.mark_downloaded = orig_mark  # type: ignore[method-assign]
+
+        # ALL 3 jobs must have active_transfers == 0 (zero permanent wedge!)
+        assert all(j.active_transfers == 0 for j in jobs), [j.active_transfers for j in jobs]
+
+
+def test_cleanup_worker_startup_sweep(test_config):
+    app = create_app(test_config)
+    cw = app.state.cleanup_worker
+
+    leftover_dir = test_config.downloads_dir / "old-job-1"
+    leftover_dir.mkdir(parents=True)
+    (leftover_dir / "stale.mp4").write_bytes(b"stale")
+    leftover_file = test_config.downloads_dir / "stray.tmp"
+    leftover_file.write_bytes(b"stray")
+
+    removed = cw.startup_sweep()
+    assert removed == 2
+    assert not leftover_dir.exists()
+    assert not leftover_file.exists()

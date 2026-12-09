@@ -13,17 +13,22 @@ import uuid
 from collections import Counter, deque
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from app.config import (
     AppConfig,
+    ThumbnailSigner,
     format_timestamp,
     is_valid_http_url,
     normalize_site_key,
     parse_timestamp_seconds,
+    sanitize_error_text,
     terminate_process_group,
-    validate_url_target,
+    validate_url_target_async,
+    write_private_file,
 )
 from app.cookies import CookieManager
+from app.egress_proxy import ValidatingEgressProxy
 from app.models import ClipJobRequest, CreateDownloadRequest, DownloadJob, PlaylistGroup
 from app.probe import ProbeInfoCache
 from app.transcoder import AUDIO_CODEC_ARGS, PresetName, ffprobe_media, run_hevc_transcode, run_local_clip
@@ -36,10 +41,13 @@ MAX_JOBS_PER_SESSION = 500
 MAX_TOTAL_JOBS = 2000
 MAX_SSE_PER_SESSION = 16
 MAX_SSE_GLOBAL = 256
+LIVE_REMUX_TIMEOUT_SECONDS = 600.0
+MAX_REMUX_STDERR_BYTES = 256 * 1024
 
 PART_FRAG_RE = re.compile(r"\.part-Frag\d+", re.IGNORECASE)
 IGNORED_PAYLOAD_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp", ".aria2")
 RESUMABLE_SUFFIXES = (".part", ".ytdl")
+INTERNAL_TMP_PREFIXES = (".transcoding-", ".finalizing.", ".clipping", ".cookies-", ".info-")
 MULTILINE_PREFIX_RE = re.compile(r"^(?P<idx>\d+):\s*")
 FFMPEG_SIZE_RE = re.compile(r"\bL?size=\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>KiB|kB|MiB|MB|GiB|GB|B)\b")
 FFMPEG_TIME_RE = re.compile(r"\btime=(?P<h>\d+):(?P<m>\d+):(?P<s>\d+(?:\.\d+)?)")
@@ -95,7 +103,6 @@ async def _iter_stream_lines(stream: asyncio.StreamReader):
                     yield text
             break
         buf += chunk
-        # Normalize CR/LF and split incrementally
         if b"\r" in buf or b"\n" in buf:
             parts = re.split(rb"[\r\n]+", buf)
             buf = parts.pop()
@@ -110,12 +117,26 @@ async def _iter_stream_lines(stream: asyncio.StreamReader):
                 yield text
 
 
+async def _read_bounded_bytes(stream: asyncio.StreamReader, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if total < max_bytes:
+            take = chunk[: max_bytes - total]
+            chunks.append(take)
+            total += len(take)
+    return b"".join(chunks)
+
+
 def _safe_float(val: str | None) -> float | None:
     if not val or val in {"NA", "None", "null"}:
         return None
     try:
         num = float(val)
-        return num if num == num else None  # guard NaN
+        return num if math.isfinite(num) else None
     except ValueError:
         return None
 
@@ -152,19 +173,27 @@ def _sanitize_thumbnail(val: object) -> str | None:
     return None
 
 
+def _is_internal_tmp_file(name: str) -> bool:
+    return name.startswith(INTERNAL_TMP_PREFIXES)
+
+
 def _largest_file(directory: Path, ignored_suffixes: tuple[str, ...], *, ignore_part_frags: bool) -> Path | None:
     if not directory.is_dir():
         return None
-    candidates: list[Path] = []
+    candidates: list[tuple[int, Path]] = []
     for path in directory.iterdir():
-        if not path.is_file() or path.name.startswith("."):
+        if not path.is_file() or _is_internal_tmp_file(path.name):
             continue
         lower = path.name.lower()
         if lower.endswith(ignored_suffixes) or (ignore_part_frags and PART_FRAG_RE.search(path.name)):
             continue
-        if path.stat().st_size > 0:
-            candidates.append(path)
-    return max(candidates, key=lambda p: p.stat().st_size) if candidates else None
+        try:
+            sz = path.stat().st_size
+        except OSError:
+            continue
+        if sz > 0:
+            candidates.append((sz, path))
+    return max(candidates, key=lambda pair: pair[0])[1] if candidates else None
 
 
 def find_payload(directory: Path) -> Path | None:
@@ -180,12 +209,15 @@ def has_resumable_parts(directory: Path) -> bool:
     if not directory.is_dir():
         return False
     for path in directory.iterdir():
-        if not path.is_file() or path.name.startswith("."):
+        if not path.is_file() or _is_internal_tmp_file(path.name):
             continue
         lower = path.name.lower()
         if lower.endswith(RESUMABLE_SUFFIXES) or PART_FRAG_RE.search(path.name):
-            if path.stat().st_size > 0:
-                return True
+            try:
+                if path.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
     return False
 
 
@@ -218,11 +250,15 @@ class QueueManager:
         ytdlp_manager: YtdlpManager,
         cookie_manager: CookieManager,
         probe_cache: ProbeInfoCache | None = None,
+        egress_proxy: ValidatingEgressProxy | None = None,
+        thumbnail_signer: ThumbnailSigner | None = None,
     ) -> None:
         self._config = config
         self._ytdlp = ytdlp_manager
         self._cookies = cookie_manager
         self._probe_cache = probe_cache
+        self._egress_proxy = egress_proxy
+        self._thumb_signer = thumbnail_signer
 
         self._jobs: dict[str, DownloadJob] = {}
         self._playlist_groups: dict[str, PlaylistGroup] = {}
@@ -237,6 +273,7 @@ class QueueManager:
         self._stop_save_requested: set[str] = set()
         self._live_timers: dict[str, asyncio.Task] = {}
         self._site_rr_order: deque[str] = deque()
+        self._background_tasks: set[asyncio.Task] = set()
 
         # Transcode & clip CPU concurrency state
         self._transcode_queue: deque[str] = deque()
@@ -246,6 +283,24 @@ class QueueManager:
 
         self._scheduler_lock = asyncio.Lock()
         self._shutting_down = False
+
+    def set_egress_proxy(self, proxy: ValidatingEgressProxy | None) -> None:
+        self._egress_proxy = proxy
+
+    def _spawn_bg(self, coro, *, name: str | None = None) -> asyncio.Task:
+        """Spawn a background task with a strong reference and automatic cleanup + error logging."""
+        task = asyncio.create_task(coro, name=name)
+        self._background_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._background_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.error("Background task %s failed: %s", t.get_name(), exc)
+
+        task.add_done_callback(_done)
+        return task
 
     @property
     def shutting_down(self) -> bool:
@@ -270,6 +325,13 @@ class QueueManager:
     def all_jobs(self) -> list[DownloadJob]:
         return list(self._jobs.values())
 
+    def _has_active_task(self, job_id: str) -> bool:
+        return (
+            job_id in self._active_downloads
+            or job_id in self._active_clips
+            or job_id in self._active_transcodes
+        )
+
     def _resolve_job_file(self, job: DownloadJob, *, prefer_original: bool = False) -> Path | None:
         directory = self.job_dir(job.id)
         if prefer_original and job.original_filename:
@@ -285,9 +347,39 @@ class QueueManager:
     def _check_job_capacity(self, session_id: str, count: int = 1) -> None:
         session_count = sum(1 for j in self._jobs.values() if j.session_id == session_id)
         if session_count + count > MAX_JOBS_PER_SESSION:
-            raise ValueError(f"Queue limit reached ({MAX_JOBS_PER_SESSION} items per browser). Please dismiss finished items first.")
+            raise ValueError(
+                f"Queue limit reached ({MAX_JOBS_PER_SESSION} items per browser). Please dismiss finished items first."
+            )
         if len(self._jobs) + count > MAX_TOTAL_JOBS:
             raise ValueError("Server queue capacity reached. Please try again later.")
+
+    def _check_free_disk_sync(self) -> None:
+        min_mb = self._config.min_free_disk_mb
+        if min_mb <= 0:
+            return
+        try:
+            usage = shutil.disk_usage(self._config.downloads_dir)
+        except OSError:
+            return
+        if usage.free < min_mb * 1024 * 1024:
+            raise RuntimeError(
+                f"Insufficient free disk space in downloads directory (less than {min_mb} MB remaining)."
+            )
+
+    def _sanitize_error(self, text: str) -> str:
+        extra = (self._egress_proxy.token,) if self._egress_proxy is not None else ()
+        return sanitize_error_text(text, extra_redactions=extra)
+
+    def _accept_client_thumbnail(self, session_id: str, raw_thumb: str | None) -> tuple[str | None, str | None]:
+        clean = _sanitize_thumbnail(raw_thumb)
+        if not clean:
+            return None, None
+        if self._thumb_signer is None:
+            return clean, None
+        signed = self._thumb_signer.sign_if_observed(session_id, clean)
+        if signed is None:
+            return None, None
+        return clean, signed
 
     # ── SSE Subscription & Broadcasting ───────────────────────────────────
 
@@ -363,7 +455,7 @@ class QueueManager:
 
     async def enqueue(self, session_id: str, req: CreateDownloadRequest) -> dict:
         url = req.url.strip()
-        await asyncio.to_thread(validate_url_target, url, allow_private=self._config.allow_private_urls)
+        await validate_url_target_async(url, allow_private=self._config.allow_private_urls)
 
         resolution = req.resolution.strip().lower()
         if resolution != "best":
@@ -380,53 +472,47 @@ class QueueManager:
         created_jobs: list[DownloadJob] = []
         created_group: PlaylistGroup | None = None
 
-        if req.download_playlist and req.playlist_entries:
+        if req.download_playlist:
+            if not req.playlist_entries:
+                raise ValueError("No valid videos selected in playlist.")
             if len(req.playlist_entries) > MAX_PLAYLIST_ENTRIES:
                 raise ValueError(f"Playlists are limited to {MAX_PLAYLIST_ENTRIES} videos per request.")
-            valid_entries = [
-                e for e in req.playlist_entries if isinstance(e, dict) and is_valid_http_url(str(e.get("url", "")))
-            ]
+            valid_entries = [e for e in req.playlist_entries if is_valid_http_url(e.url)]
             if not valid_entries:
                 raise ValueError("No valid videos selected in playlist.")
-            self._check_job_capacity(session_id, len(valid_entries))
 
             if not self._config.allow_private_urls:
-                def _validate_entries_sync(entries: list[dict]) -> None:
-                    checked_hosts: set[tuple[str, int]] = set()
-                    from urllib.parse import urlparse
-                    for entry in entries:
-                        e_url = str(entry["url"]).strip()
-                        p = urlparse(e_url)
-                        key = ((p.hostname or "").lower(), p.port or (443 if p.scheme == "https" else 80))
-                        if key in checked_hosts:
-                            continue
-                        validate_url_target(e_url, allow_private=False)
-                        checked_hosts.add(key)
-
-                await asyncio.to_thread(_validate_entries_sync, valid_entries)
+                checked_hosts: set[tuple[str, int]] = set()
+                for entry in valid_entries:
+                    e_url = entry.url.strip()
+                    p = urlparse(e_url)
+                    default_port = 443 if p.scheme == "https" else 80
+                    port = p.port if p.port is not None else default_port
+                    key = ((p.hostname or "").lower(), port)
+                    if key in checked_hosts:
+                        continue
+                    await validate_url_target_async(e_url, allow_private=False)
+                    checked_hosts.add(key)
 
             parsed_entries: list[dict] = []
             for idx, entry in enumerate(valid_entries, start=1):
-                entry_url = str(entry["url"]).strip()
-                raw_idx = entry.get("index")
-                if raw_idx is None or isinstance(raw_idx, bool):
-                    pl_idx = idx
-                else:
-                    try:
-                        pl_idx = int(raw_idx)
-                    except (TypeError, ValueError):
-                        pl_idx = idx
-                dur_val = _safe_positive_duration(entry.get("duration"))
+                entry_url = entry.url.strip()
+                pl_idx = entry.index if entry.index is not None else idx
+                dur_val = _safe_positive_duration(entry.duration)
+                thumb, thumb_proxy = self._accept_client_thumbnail(session_id, entry.thumbnail)
                 parsed_entries.append(
                     {
                         "url": entry_url,
                         "index": pl_idx,
-                        "title": str(entry.get("title") or entry_url)[:300],
-                        "thumbnail": _sanitize_thumbnail(entry.get("thumbnail")),
+                        "title": (entry.title or entry_url).strip()[:300] or entry_url[:300],
+                        "thumbnail": thumb,
+                        "thumbnail_proxy": thumb_proxy,
                         "duration": dur_val,
                     }
                 )
 
+            # Atomic capacity check + synchronous insertion (no await between check and dict writes)
+            self._check_job_capacity(session_id, len(parsed_entries))
             group_id = str(uuid.uuid4())
             created_group = PlaylistGroup(
                 id=group_id,
@@ -435,7 +521,6 @@ class QueueManager:
                 url=url,
             )
             self._playlist_groups[group_id] = created_group
-            await self._push_session(session_id, "playlist_added", created_group.to_dict())
 
             for item in parsed_entries:
                 job = DownloadJob(
@@ -453,15 +538,21 @@ class QueueManager:
                     playlist_index=item["index"],
                     title=item["title"],
                     thumbnail=item["thumbnail"],
+                    thumbnail_proxy=item["thumbnail_proxy"],
                     duration=item["duration"],
                     source_duration=item["duration"],
                 )
                 self._jobs[job.id] = job
                 created_jobs.append(job)
+
+            await self._push_session(session_id, "playlist_added", created_group.to_dict())
+            for job in created_jobs:
                 await self._emit_job(job)
         else:
+            # Atomic capacity check + synchronous insertion
             self._check_job_capacity(session_id, 1)
             safe_dur = _safe_positive_duration(req.duration)
+            thumb, thumb_proxy = self._accept_client_thumbnail(session_id, req.thumbnail)
             job = DownloadJob(
                 id=str(uuid.uuid4()),
                 session_id=session_id,
@@ -483,7 +574,8 @@ class QueueManager:
                     else None
                 ),
                 title=req.title.strip()[:300] if req.title else None,
-                thumbnail=_sanitize_thumbnail(req.thumbnail),
+                thumbnail=thumb,
+                thumbnail_proxy=thumb_proxy,
                 duration=safe_dur,
                 source_duration=safe_dur,
             )
@@ -596,9 +688,16 @@ class QueueManager:
         cookie_path: Path | None,
         info_json_path: Path | None = None,
         impersonate: str | None = None,
+        *,
+        command_prefix: list[str] | None = None,
+        proxy_url: str | None = None,
     ) -> list[str]:
+        escaped_dir = str(directory).replace("%", "%%")
+        output_template = f"{escaped_dir}{os.sep}%(title).150B [%(id)s].%(ext)s"
+        prefix = command_prefix if command_prefix is not None else self._ytdlp.command_prefix()
+
         cmd = [
-            *self._ytdlp.command_prefix(),
+            *prefix,
             "--no-playlist",
             "--no-quiet",
             "--newline",
@@ -616,8 +715,14 @@ class QueueManager:
             "--progress-template",
             "postprocess:YTDLP_POST\t%(progress.status)s\t%(progress.postprocessor)s",
             "-o",
-            str(directory / "%(title).150B [%(id)s].%(ext)s"),
+            output_template,
         ]
+
+        if not job.is_live and self._config.max_download_filesize_mb > 0:
+            cmd.extend(["--max-filesize", f"{self._config.max_download_filesize_mb}M"])
+
+        if proxy_url:
+            cmd.extend(["--proxy", proxy_url])
 
         if impersonate:
             cmd.extend(["--impersonate", impersonate])
@@ -702,7 +807,18 @@ class QueueManager:
             ext = job.audio_format
             out_path = directory / f"{stem}.{ext}"
             tmp_out = directory / f".finalizing.{ext}"
-            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw_file), "-vn", *AUDIO_CODEC_ARGS[ext], str(tmp_out)]
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(raw_file),
+                "-vn",
+                *AUDIO_CODEC_ARGS[ext],
+                str(tmp_out),
+            ]
         else:
             ext = job.video_container if job.video_container in {"mp4", "mkv", "webm"} else "mp4"
             out_path = directory / f"{stem}.{ext}"
@@ -713,7 +829,7 @@ class QueueManager:
             cmd.append(str(tmp_out))
 
         async def _run_remux(args: list[str], tmp_target: Path) -> tuple[int, bytes]:
-            tmp_target.unlink(missing_ok=True)
+            await asyncio.to_thread(tmp_target.unlink, True)
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=asyncio.subprocess.PIPE,
@@ -721,25 +837,43 @@ class QueueManager:
                 start_new_session=True,
             )
             self._active_procs[job.id] = proc
+            assert proc.stdout is not None and proc.stderr is not None
+            stdout_task = asyncio.create_task(_read_bounded_bytes(proc.stdout, 65536))
+            stderr_task = asyncio.create_task(_read_bounded_bytes(proc.stderr, MAX_REMUX_STDERR_BYTES))
             try:
-                _, stderr_b = await proc.communicate()
+                _, stderr_b = await asyncio.wait_for(
+                    asyncio.gather(stdout_task, stderr_task),
+                    timeout=LIVE_REMUX_TIMEOUT_SECONDS,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=10.0)
                 return proc.returncode or 0, stderr_b
+            except asyncio.TimeoutError:
+                stdout_task.cancel()
+                stderr_task.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+                await terminate_process_group(proc, signal.SIGTERM, grace_seconds=2.0)
+                await asyncio.to_thread(tmp_target.unlink, True)
+                return 124, b"Livestream finalization timed out."
             except BaseException:
+                stdout_task.cancel()
+                stderr_task.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
                 if proc.returncode is None:
                     await terminate_process_group(proc, signal.SIGTERM, grace_seconds=2.0)
-                tmp_target.unlink(missing_ok=True)
+                await asyncio.to_thread(tmp_target.unlink, True)
                 raise
 
         rc, stderr_b = await _run_remux(cmd, tmp_out)
         if job.id in self._cancel_requested:
-            tmp_out.unlink(missing_ok=True)
+            await asyncio.to_thread(tmp_out.unlink, True)
             raise asyncio.CancelledError()
-        if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-            os.replace(tmp_out, out_path)
+        ok1 = await asyncio.to_thread(lambda: rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0)
+        if ok1:
+            await asyncio.to_thread(os.replace, tmp_out, out_path)
             if out_path != raw_file:
-                raw_file.unlink(missing_ok=True)
+                await asyncio.to_thread(raw_file.unlink, True)
             return out_path
-        tmp_out.unlink(missing_ok=True)
+        await asyncio.to_thread(tmp_out.unlink, True)
 
         # Fallback: remux into .mkv with stream copy if MP4/WebM codec mismatch occurred
         mkv_path = directory / f"{stem}.mkv"
@@ -749,19 +883,20 @@ class QueueManager:
             tmp_mkv,
         )
         if job.id in self._cancel_requested:
-            tmp_mkv.unlink(missing_ok=True)
+            await asyncio.to_thread(tmp_mkv.unlink, True)
             raise asyncio.CancelledError()
-        if rc2 == 0 and tmp_mkv.is_file() and tmp_mkv.stat().st_size > 0:
-            os.replace(tmp_mkv, mkv_path)
+        ok2 = await asyncio.to_thread(lambda: rc2 == 0 and tmp_mkv.is_file() and tmp_mkv.stat().st_size > 0)
+        if ok2:
+            await asyncio.to_thread(os.replace, tmp_mkv, mkv_path)
             if mkv_path != raw_file:
-                raw_file.unlink(missing_ok=True)
+                await asyncio.to_thread(raw_file.unlink, True)
             return mkv_path
-        tmp_mkv.unlink(missing_ok=True)
+        await asyncio.to_thread(tmp_mkv.unlink, True)
 
         # Last resort: rename raw recording without .part suffix
         if raw_file.name.endswith(".part"):
             fallback = directory / raw_file.name[:-5]
-            os.replace(raw_file, fallback)
+            await asyncio.to_thread(os.replace, raw_file, fallback)
             return fallback
         err_msg = stderr_b.decode("utf-8", errors="replace").strip()
         logger.warning("Live remux fallback used for %s (%s)", job.id, err_msg)
@@ -769,13 +904,17 @@ class QueueManager:
 
     async def _run_download_job(self, job: DownloadJob) -> None:
         directory = self.job_dir(job.id)
-        directory.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
         cookie_path: Path | None = None
         info_json_path: Path | None = None
         stderr_lines: deque[str] = deque(maxlen=40)
 
+        active_proxy = None if self._config.allow_private_urls else self._egress_proxy
+        proxy_url = active_proxy.proxy_url if active_proxy is not None else None
+
         async def _exec_ytdlp(cmd: list[str]) -> int:
-            env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+            base_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+            env = active_proxy.subprocess_env(base_env) if active_proxy is not None else base_env
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -823,6 +962,8 @@ class QueueManager:
                         thumb = _sanitize_thumbnail(meta.get("thumbnail"))
                         if thumb:
                             job.thumbnail = thumb
+                            if self._thumb_signer is not None:
+                                job.thumbnail_proxy = self._thumb_signer.register_and_sign(job.session_id, thumb)
                         dur = _safe_positive_duration(meta.get("duration"))
                         if dur is not None:
                             job.duration = dur
@@ -1031,7 +1172,13 @@ class QueueManager:
                         detail = "Solving JS challenge (Deno)…"
                     elif "downloading webpage" in low or "extracting url" in low:
                         detail = "Fetching page info…"
-                    elif "downloading player" in low or "downloading android" in low or "downloading tv" in low or "downloading m3u8" in low or "downloading mpd" in low:
+                    elif (
+                        "downloading player" in low
+                        or "downloading android" in low
+                        or "downloading tv" in low
+                        or "downloading m3u8" in low
+                        or "downloading mpd" in low
+                    ):
                         detail = "Loading stream manifest…"
                     elif line.startswith("[info]") and "downloading" in low:
                         detail = "Starting stream transfer…"
@@ -1051,68 +1198,90 @@ class QueueManager:
             return await proc.wait()
 
         try:
+            # Re-validate target URL right before execution (defends against DNS rebinding while queued)
+            await validate_url_target_async(job.url, allow_private=self._config.allow_private_urls)
+            await asyncio.to_thread(self._check_free_disk_sync)
+
             # Write temporary per-job cookies to local /data/tmp (never onto a separate/NAS downloads mount)
-            cookie_path = self._cookies.build_job_cookie_file(job.session_id, job.url, self._config.tmp_dir)
+            cookie_path = await asyncio.to_thread(
+                self._cookies.build_job_cookie_file, job.session_id, job.url, self._config.tmp_dir
+            )
             if cookie_path:
                 self._active_tmp_names.add(cookie_path.name)
 
             # Reuse cached probe info JSON when available (skips webpage fetch & Deno JS re-solving!)
             used_cached_info = False
             if not job.is_live and self._probe_cache is not None:
-                cached_info = self._probe_cache.get(job.session_id, job.url)
-                if cached_info is not None:
-                    self._config.tmp_dir.mkdir(parents=True, exist_ok=True)
+                raw_cached = self._probe_cache.get_raw_json(job.session_id, job.url)
+                if raw_cached is not None:
                     info_json_path = self._config.tmp_dir / f".info-{job.id}.json"
-                    info_json_path.write_text(json.dumps(cached_info), encoding="utf-8")
+                    await asyncio.to_thread(write_private_file, info_json_path, raw_cached, 0o600)
                     self._active_tmp_names.add(info_json_path.name)
                     used_cached_info = True
 
-            cmd = self.build_ytdlp_command(job, directory, cookie_path, info_json_path=info_json_path)
-            logger.info(
-                "Starting yt-dlp job %s (%s, site=%s, cached_probe=%s, cookies=%s)",
-                job.id,
-                job.mode,
-                job.site_key,
-                used_cached_info,
-                cookie_path is not None,
-            )
-
-            rc = await _exec_ytdlp(cmd)
-
-            # Transparent fallback if cached probe info expired or failed for any reason
-            if (
-                used_cached_info
-                and rc != 0
-                and job.id not in self._cancel_requested
-                and job.id not in self._stop_save_requested
-            ):
-                logger.info("Cached probe info failed for %s (rc=%s); retrying with live URL", job.id, rc)
-                if self._probe_cache is not None:
-                    self._probe_cache.evict(job.session_id, job.url)
-                stderr_lines.clear()
-                fallback_cmd = self.build_ytdlp_command(job, directory, cookie_path, info_json_path=None)
-                rc = await _exec_ytdlp(fallback_cmd)
-
-            # Retry once with curl_cffi browser TLS impersonation on HTTP 403 / Cloudflare / Reddit API blocks
-            if (
-                rc != 0
-                and job.id not in self._cancel_requested
-                and job.id not in self._stop_save_requested
-                and self._ytdlp.has_impersonate_support()
-                and should_retry_with_impersonate("\n".join(stderr_lines))
-            ):
-                logger.info("Job %s hit bot/403 block (rc=%s); retrying with browser impersonation", job.id, rc)
-                if self._probe_cache is not None:
-                    self._probe_cache.evict(job.session_id, job.url)
-                stderr_lines.clear()
-                impersonate_cmd = self.build_ytdlp_command(
+            with self._ytdlp.acquire_command_prefix() as prefix:
+                cmd = self.build_ytdlp_command(
                     job,
                     directory,
                     cookie_path,
-                    info_json_path=None,
-                    impersonate=IMPERSONATE_FALLBACK_TARGET,
+                    info_json_path=info_json_path,
+                    command_prefix=prefix,
+                    proxy_url=proxy_url,
                 )
-                rc = await _exec_ytdlp(impersonate_cmd)
+                logger.info(
+                    "Starting yt-dlp job %s (%s, site=%s, cached_probe=%s, cookies=%s)",
+                    job.id,
+                    job.mode,
+                    job.site_key,
+                    used_cached_info,
+                    cookie_path is not None,
+                )
+
+                rc = await _exec_ytdlp(cmd)
+
+                # Transparent fallback if cached probe info expired or failed for any reason
+                if (
+                    used_cached_info
+                    and rc != 0
+                    and job.id not in self._cancel_requested
+                    and job.id not in self._stop_save_requested
+                ):
+                    logger.info("Cached probe info failed for %s (rc=%s); retrying with live URL", job.id, rc)
+                    if self._probe_cache is not None:
+                        self._probe_cache.evict(job.session_id, job.url)
+                    stderr_lines.clear()
+                    fallback_cmd = self.build_ytdlp_command(
+                        job,
+                        directory,
+                        cookie_path,
+                        info_json_path=None,
+                        command_prefix=prefix,
+                        proxy_url=proxy_url,
+                    )
+                    rc = await _exec_ytdlp(fallback_cmd)
+
+                # Retry once with curl_cffi browser TLS impersonation on HTTP 403 / Cloudflare / Reddit API blocks
+                if (
+                    rc != 0
+                    and job.id not in self._cancel_requested
+                    and job.id not in self._stop_save_requested
+                    and self._ytdlp.has_impersonate_support()
+                    and should_retry_with_impersonate("\n".join(stderr_lines))
+                ):
+                    logger.info("Job %s hit bot/403 block (rc=%s); retrying with browser impersonation", job.id, rc)
+                    if self._probe_cache is not None:
+                        self._probe_cache.evict(job.session_id, job.url)
+                    stderr_lines.clear()
+                    impersonate_cmd = self.build_ytdlp_command(
+                        job,
+                        directory,
+                        cookie_path,
+                        info_json_path=None,
+                        impersonate=IMPERSONATE_FALLBACK_TARGET,
+                        command_prefix=prefix,
+                        proxy_url=proxy_url,
+                    )
+                    rc = await _exec_ytdlp(impersonate_cmd)
 
             self._cancel_live_timer(job.id)
 
@@ -1121,7 +1290,7 @@ class QueueManager:
                 job.status = "cancelled"
                 job.speed = None
                 job.eta = None
-                job.resumable = False if job.is_live else has_resumable_parts(directory)
+                job.resumable = False if job.is_live else await asyncio.to_thread(has_resumable_parts, directory)
                 await self._emit_job(job)
                 logger.info("Job %s cancelled (resumable=%s)", job.id, job.resumable)
                 return
@@ -1133,14 +1302,14 @@ class QueueManager:
                 job.eta = None
                 await self._emit_job(job)
 
-                payload = find_payload(directory)
+                payload = await asyncio.to_thread(find_payload, directory)
                 needs_finalize = (
                     payload is None
                     or payload.suffix.lower() == ".ts"
                     or (job.mode == "audio" and payload.suffix.lower() != f".{job.audio_format}")
                 )
                 if needs_finalize:
-                    raw_rec = payload or find_raw_live_recording(directory)
+                    raw_rec = payload or await asyncio.to_thread(find_raw_live_recording, directory)
                     if raw_rec is None:
                         raise RuntimeError("No livestream media was recorded before stopping.")
                     payload = await self._finalize_live_raw_file(job, raw_rec, directory)
@@ -1153,10 +1322,14 @@ class QueueManager:
             if rc != 0:
                 details = "\n".join(stderr_lines).strip()
                 err_lines = [ln for ln in stderr_lines if ln.startswith("ERROR:")]
-                summary = err_lines[-1] if err_lines else (stderr_lines[-1] if stderr_lines else f"yt-dlp exited with code {rc}")
+                summary = (
+                    err_lines[-1]
+                    if err_lines
+                    else (stderr_lines[-1] if stderr_lines else f"yt-dlp exited with code {rc}")
+                )
                 raise RuntimeError(summary + ("\n\n" + details if details and details != summary else ""))
 
-            payload = find_payload(directory)
+            payload = await asyncio.to_thread(find_payload, directory)
             if payload is None:
                 raise RuntimeError("Download finished without producing a media file.")
 
@@ -1169,38 +1342,38 @@ class QueueManager:
             job.status = "cancelled"
             job.speed = None
             job.eta = None
-            job.resumable = False if job.is_live else has_resumable_parts(directory)
+            job.resumable = False if job.is_live else await asyncio.to_thread(has_resumable_parts, directory)
             await self._emit_job(job)
         except Exception as exc:
             logger.exception("Download job %s failed", job.id)
-            raw_msg = str(exc).strip()
+            raw_msg = self._sanitize_error(str(exc).strip())
             lines = [ln for ln in raw_msg.splitlines() if ln.strip()]
             job.status = "failed"
             job.speed = None
             job.eta = None
             job.error = lines[0][:240] if lines else "Download failed."
             job.error_details = raw_msg[:4000] if raw_msg else None
-            job.resumable = False if job.is_live else has_resumable_parts(directory)
+            job.resumable = False if job.is_live else await asyncio.to_thread(has_resumable_parts, directory)
             await self._emit_job(job)
         finally:
             self._cancel_live_timer(job.id)
             if cookie_path:
                 self._active_tmp_names.discard(cookie_path.name)
-                cookie_path.unlink(missing_ok=True)
+                await asyncio.to_thread(cookie_path.unlink, True)
             if info_json_path:
                 self._active_tmp_names.discard(info_json_path.name)
-                info_json_path.unlink(missing_ok=True)
+                await asyncio.to_thread(info_json_path.unlink, True)
             self._active_procs.pop(job.id, None)
             self._active_downloads.pop(job.id, None)
             self._cancel_requested.discard(job.id)
             self._stop_save_requested.discard(job.id)
             if job.id not in self._jobs:
-                _remove_dir_silent(directory)
+                await asyncio.to_thread(_remove_dir_silent, directory)
             if not self._shutting_down:
-                asyncio.create_task(self._schedule_downloads())
+                self._spawn_bg(self._schedule_downloads(), name="sched-dl")
 
     async def _on_download_payload_ready(self, job: DownloadJob, payload: Path) -> None:
-        size = payload.stat().st_size
+        size = (await asyncio.to_thread(payload.stat)).st_size
         job.filename = payload.name
         job.original_filename = payload.name
         job.final_size = size
@@ -1218,6 +1391,12 @@ class QueueManager:
                 job.duration = probed.duration
             elif expected_clip is not None:
                 job.duration = expected_clip
+        elif job.is_live or job.duration is None:
+            probed = await ffprobe_media(payload)
+            if probed.duration is not None:
+                job.duration = probed.duration
+                if job.source_duration is None or job.is_live:
+                    job.source_duration = probed.duration
 
         if job.mode == "video" and job.transcode_preset in {"balanced", "compact"}:
             job.status = "transcoding"
@@ -1242,12 +1421,12 @@ class QueueManager:
         directory = self.job_dir(job.id)
         try:
             # Always transcode from the preserved original file when available (avoids double-compression!)
-            source_path = self._resolve_job_file(job, prefer_original=True)
+            source_path = await asyncio.to_thread(self._resolve_job_file, job, prefer_original=True)
             if not source_path:
                 raise RuntimeError("Video file is no longer available on disk.")
             if not job.original_filename:
                 job.original_filename = source_path.name
-                job.original_size = source_path.stat().st_size
+                job.original_size = (await asyncio.to_thread(source_path.stat)).st_size
 
             prev_active_name = job.filename
             preset: PresetName = "compact" if job.transcode_preset == "compact" else "balanced"
@@ -1267,6 +1446,7 @@ class QueueManager:
                     preset=preset,
                     threads=self._config.transcode_threads,
                     keep_source=True,
+                    timeout_seconds=float(self._config.transcode_timeout_seconds),
                     on_progress=_on_progress,
                     on_process_started=_on_started,
                 )
@@ -1277,10 +1457,10 @@ class QueueManager:
                 and prev_active_name != job.original_filename
                 and prev_active_name != new_path.name
             ):
-                (directory / prev_active_name).unlink(missing_ok=True)
+                await asyncio.to_thread((directory / prev_active_name).unlink, True)
 
             job.filename = new_path.name
-            job.final_size = new_path.stat().st_size
+            job.final_size = (await asyncio.to_thread(new_path.stat)).st_size
             job.transcoded_preset = preset
             job.transcode_speed = None
             job.eta = None
@@ -1298,8 +1478,8 @@ class QueueManager:
             )
 
         except asyncio.CancelledError:
-            if job.transcode_requested_post and job.filename and (directory / job.filename).is_file():
-                # Restore intact file cleanly back to previous ready/downloaded status!
+            has_file = bool(job.filename and await asyncio.to_thread((directory / job.filename).is_file))
+            if job.transcode_requested_post and has_file:
                 job.status = job.pre_transcode_status
                 job.progress = 100.0
                 job.transcode_speed = None
@@ -1310,31 +1490,33 @@ class QueueManager:
                 job.status = "cancelled"
                 job.transcode_speed = None
                 job.eta = None
-                job.resumable = bool(job.filename and (directory / job.filename).is_file())
+                job.resumable = has_file
             await self._emit_job(job)
         except Exception as exc:
             logger.exception("Transcode job %s failed", job.id)
-            if job.transcode_requested_post and job.filename and (directory / job.filename).is_file():
+            clean_err = self._sanitize_error(str(exc))
+            has_file = bool(job.filename and await asyncio.to_thread((directory / job.filename).is_file))
+            if job.transcode_requested_post and has_file:
                 job.status = job.pre_transcode_status
                 job.progress = 100.0
                 job.transcode_speed = None
                 job.eta = None
                 job.transcode_preset = job.transcoded_preset or "none"  # type: ignore[assignment]
-                job.error = f"Transcode failed (original preserved): {str(exc)[:200]}"
+                job.error = f"Transcode failed (original preserved): {clean_err[:200]}"
                 job.transcode_requested_post = False
             else:
                 job.status = "failed"
-                job.error = f"Transcode failed: {str(exc)[:200]}"
-                job.error_details = str(exc)[:4000]
+                job.error = f"Transcode failed: {clean_err[:200]}"
+                job.error_details = clean_err[:4000]
             await self._emit_job(job)
         finally:
             self._active_procs.pop(job.id, None)
             self._active_transcodes.pop(job.id, None)
             self._cancel_requested.discard(job.id)
             if job.id not in self._jobs:
-                _remove_dir_silent(directory)
+                await asyncio.to_thread(_remove_dir_silent, directory)
             if not self._shutting_down:
-                asyncio.create_task(self._schedule_transcodes())
+                self._spawn_bg(self._schedule_transcodes(), name="sched-xc")
 
     # ── Job Controls ──────────────────────────────────────────────────────
 
@@ -1345,7 +1527,7 @@ class QueueManager:
 
         if job.status == "queued":
             job.status = "cancelled"
-            job.resumable = has_resumable_parts(self.job_dir(job.id))
+            job.resumable = await asyncio.to_thread(has_resumable_parts, self.job_dir(job.id))
             await self._emit_job(job)
             return job
 
@@ -1358,7 +1540,10 @@ class QueueManager:
                 return job
             proc = self._active_procs.get(job.id)
             if proc and proc.returncode is None:
-                asyncio.create_task(terminate_process_group(proc, signal.SIGINT, grace_seconds=3.0))
+                self._spawn_bg(
+                    terminate_process_group(proc, signal.SIGINT, grace_seconds=3.0),
+                    name=f"kill-{job.id[:8]}",
+                )
             else:
                 task = self._active_downloads.get(job.id)
                 if task and not task.done():
@@ -1369,15 +1554,17 @@ class QueueManager:
             self._cancel_requested.add(job.id)
             try:
                 self._transcode_queue.remove(job.id)
-                # Was queued waiting for transcode slot
-                if job.transcode_requested_post and job.filename and (self.job_dir(job.id) / job.filename).is_file():
+                has_file = bool(
+                    job.filename and await asyncio.to_thread((self.job_dir(job.id) / job.filename).is_file)
+                )
+                if job.transcode_requested_post and has_file:
                     job.status = job.pre_transcode_status
                     job.progress = 100.0
                     job.transcode_preset = job.transcoded_preset or "none"  # type: ignore[assignment]
                     job.transcode_requested_post = False
                 else:
                     job.status = "cancelled"
-                    job.resumable = bool(job.filename and (self.job_dir(job.id) / job.filename).is_file())
+                    job.resumable = has_file
                 await self._emit_job(job)
                 return job
             except ValueError:
@@ -1405,7 +1592,10 @@ class QueueManager:
         proc = self._active_procs.get(job.id)
         if proc and proc.returncode is None:
             # Graceful SIGINT allows yt-dlp to flush and finalize recorded MPEG-TS stream cleanly
-            asyncio.create_task(terminate_process_group(proc, signal.SIGINT, grace_seconds=12.0))
+            self._spawn_bg(
+                terminate_process_group(proc, signal.SIGINT, grace_seconds=12.0),
+                name=f"stop-save-{job.id[:8]}",
+            )
         return job
 
     async def resume_job(self, session_id: str, job_id: str) -> DownloadJob | None:
@@ -1419,12 +1609,13 @@ class QueueManager:
 
         directory = self.job_dir(job.id)
         # If an up-front transcode was cancelled AFTER download succeeded, resume straight into transcoding!
-        if (
+        has_downloaded_payload = bool(
             job.mode == "video"
             and job.transcode_preset in {"balanced", "compact"}
             and job.filename
-            and (directory / job.filename).is_file()
-        ):
+            and await asyncio.to_thread((directory / job.filename).is_file)
+        )
+        if has_downloaded_payload:
             job.status = "transcoding"
             job.error = None
             job.error_details = None
@@ -1434,9 +1625,14 @@ class QueueManager:
             await self._schedule_transcodes()
             return job
 
+        # Re-validate target URL before re-queuing (defends against policy changes or DNS rebinding)
+        await validate_url_target_async(job.url, allow_private=self._config.allow_private_urls)
+        if job.id not in self._jobs or job.status not in {"cancelled", "failed"}:
+            return self.get_job(session_id, job_id)
+
         if job.is_live:
             # Live streams cannot resume partial .ts/.part fragments cleanly
-            _remove_dir_silent(directory)
+            await asyncio.to_thread(_remove_dir_silent, directory)
             job.resumable = False
 
         job.status = "queued"
@@ -1464,13 +1660,17 @@ class QueueManager:
             raise ValueError("Only completed video downloads can be transcoded.")
         if job.active_transfers > 0:
             raise ValueError("Cannot transcode while the file is currently being downloaded or clipped.")
-        source_path = self._resolve_job_file(job, prefer_original=True)
+        source_path = await asyncio.to_thread(self._resolve_job_file, job, prefer_original=True)
         if not source_path:
             raise ValueError("Media file is no longer available on disk.")
+        # Re-verify state after thread hop
+        if job.status not in {"ready", "downloaded"} or job.active_transfers > 0:
+            raise ValueError("Cannot transcode while the file is busy or no longer ready.")
 
         if not job.original_filename:
             job.original_filename = source_path.name
-        job.original_size = job.original_size or source_path.stat().st_size
+        if not job.original_size:
+            job.original_size = (await asyncio.to_thread(source_path.stat)).st_size
         job.pre_transcode_status = job.status
         job.transcode_preset = preset
         job.transcode_requested_post = True
@@ -1495,7 +1695,6 @@ class QueueManager:
             return None
         if source.status not in {"ready", "downloaded"}:
             raise ValueError("Only completed downloads can be clipped.")
-        self._check_job_capacity(session_id, 1)
 
         start_sec = parse_timestamp_seconds(req.clip_start)
         end_sec = parse_timestamp_seconds(req.clip_end)
@@ -1533,7 +1732,9 @@ class QueueManager:
                 if is_from_live:
                     parent = self.get_job(session_id, source.parent_job_id) if source.parent_job_id else None
                     parent_path = (
-                        self._resolve_job_file(parent, prefer_original=(req.source_variant == "original"))
+                        await asyncio.to_thread(
+                            self._resolve_job_file, parent, prefer_original=(req.source_variant == "original")
+                        )
                         if parent and parent.status in {"ready", "downloaded"}
                         else None
                     )
@@ -1545,11 +1746,9 @@ class QueueManager:
                     local_start = eff_start
                     local_end = end_sec
                 else:
-                    await asyncio.to_thread(
-                        validate_url_target,
-                        source.url,
-                        allow_private=self._config.allow_private_urls,
-                    )
+                    await validate_url_target_async(source.url, allow_private=self._config.allow_private_urls)
+                    # Atomic capacity check + synchronous insertion after all awaits
+                    self._check_job_capacity(session_id, 1)
                     transcode_preset = (
                         source.transcoded_preset
                         if (
@@ -1575,6 +1774,7 @@ class QueueManager:
                         status="queued",
                         title=base_title[:300],
                         thumbnail=source.thumbnail,
+                        thumbnail_proxy=source.thumbnail_proxy,
                         duration=full_duration,
                         source_duration=full_duration,
                     )
@@ -1594,10 +1794,16 @@ class QueueManager:
                 local_end = (end_sec - src_start) if end_sec is not None else None
                 use_label_bounds = True
 
-        source_path = self._resolve_job_file(local_source_job, prefer_original=(req.source_variant == "original"))
+        source_path = await asyncio.to_thread(
+            self._resolve_job_file, local_source_job, prefer_original=(req.source_variant == "original")
+        )
         if not source_path:
             raise ValueError("Source media file is no longer available on disk.")
+        if local_source_job.id not in self._jobs or local_source_job.status not in {"ready", "downloaded"}:
+            raise ValueError("Source download is no longer available.")
 
+        # Atomic capacity check + synchronous insertion + transfer-protection increment
+        self._check_job_capacity(session_id, 1)
         start_label = format_timestamp(eff_start)
         end_label = format_timestamp(end_sec) if end_sec is not None else "end"
 
@@ -1616,6 +1822,7 @@ class QueueManager:
             status="processing",
             title=f"{base_title} [Clip {start_label}–{end_label}]"[:300],
             thumbnail=source.thumbnail,
+            thumbnail_proxy=source.thumbnail_proxy,
             duration=full_duration,
             source_duration=full_duration,
             from_live=is_from_live,
@@ -1623,10 +1830,10 @@ class QueueManager:
             progress=0.0,
         )
         self._jobs[clip_job.id] = clip_job
-        await self._emit_job(clip_job)
-
         # Protect source directory from deletion while clipping reads it
         local_source_job.active_transfers += 1
+        await self._emit_job(clip_job)
+
         sem = self._cpu_encode_sem if (req.exact_cut and source.mode == "video") else self._clip_sem
 
         async def _run_clip() -> None:
@@ -1652,15 +1859,16 @@ class QueueManager:
                         mode=source.mode,
                         audio_format=source.audio_format,
                         threads=self._config.transcode_threads,
+                        timeout_seconds=float(min(self._config.transcode_timeout_seconds, 1800)),
                         on_progress=_on_prog,
                         on_process_started=_on_started,
                         label_start=eff_start if use_label_bounds else None,
                         label_end=end_sec if use_label_bounds else None,
                     )
                 if clip_job.id in self._cancel_requested or clip_job.id not in self._jobs:
-                    out_path.unlink(missing_ok=True)
+                    await asyncio.to_thread(out_path.unlink, True)
                     raise asyncio.CancelledError()
-                size = out_path.stat().st_size
+                size = (await asyncio.to_thread(out_path.stat)).st_size
                 clip_job.filename = out_path.name
                 clip_job.original_filename = out_path.name
                 clip_job.final_size = size
@@ -1688,9 +1896,10 @@ class QueueManager:
                     clip_job.resumable = False
                 else:
                     logger.exception("Local clip %s failed", clip_job.id)
+                    clean_err = self._sanitize_error(str(exc))
                     clip_job.status = "failed"
-                    clip_job.error = str(exc).splitlines()[0][:240] if str(exc) else "Clipping failed."
-                    clip_job.error_details = str(exc)[:4000]
+                    clip_job.error = clean_err.splitlines()[0][:240] if clean_err else "Clipping failed."
+                    clip_job.error_details = clean_err[:4000]
                 await self._emit_job(clip_job)
             finally:
                 local_source_job.active_transfers = max(0, local_source_job.active_transfers - 1)
@@ -1698,23 +1907,37 @@ class QueueManager:
                 self._active_clips.pop(clip_job.id, None)
                 self._cancel_requested.discard(clip_job.id)
                 if clip_job.id not in self._jobs:
-                    _remove_dir_silent(clip_dir)
+                    await asyncio.to_thread(_remove_dir_silent, clip_dir)
 
         task = asyncio.create_task(_run_clip(), name=f"clip-{clip_job.id[:8]}")
         self._active_clips[clip_job.id] = task
         return clip_job
 
-    async def _wait_for_active_task(self, job_id: str, timeout: float = 2.0) -> None:
+    async def _wait_for_active_task(self, job_id: str, timeout: float = 8.5) -> bool:
+        """Wait for an active task to finish; escalates to SIGKILL if needed. Returns True if finished."""
         task = (
             self._active_downloads.get(job_id)
             or self._active_clips.get(job_id)
             or self._active_transcodes.get(job_id)
         )
-        if task:
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-            except Exception:
-                pass
+        if not task or task.done():
+            return True
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            proc = self._active_procs.get(job_id)
+            if proc and proc.returncode is None:
+                await terminate_process_group(proc, signal.SIGKILL, grace_seconds=1.5)
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                except Exception:
+                    pass
+            return task.done()
+        except Exception:
+            return task.done()
 
     async def dismiss_job(self, session_id: str, job_id: str) -> bool:
         job = self.get_job(session_id, job_id)
@@ -1727,7 +1950,9 @@ class QueueManager:
             raise ValueError("Cannot dismiss while file transfer is in progress.")
 
         self._jobs.pop(job_id, None)
-        _remove_dir_silent(self.job_dir(job_id))
+        # Only remove directory immediately when no task still holds it; otherwise task's finally cleans it safely
+        if not self._has_active_task(job_id):
+            await asyncio.to_thread(_remove_dir_silent, self.job_dir(job_id))
         await self._push_session(session_id, "job_removed", {"id": job_id})
         await self._prune_empty_playlists(session_id)
         return True
@@ -1741,18 +1966,20 @@ class QueueManager:
         await self._emit_job(job)
         logger.info("Marked download %s as downloaded (retained until dismiss or TTL expiry)", job.id)
 
-    async def cleanup_ephemeral_for_session(self, session_id: str) -> int:
-        """Remove cancelled & downloaded items for a session and delete their files."""
+    async def cleanup_ephemeral_for_session(self, session_id: str, *, include_failed: bool = False) -> int:
+        """Remove finished ephemeral items (cancelled, downloaded, and optionally failed) for a session."""
+        target_statuses = {"cancelled", "downloaded", "failed"} if include_failed else {"cancelled", "downloaded"}
         to_remove = [
             j
             for j in self._jobs.values()
             if j.session_id == session_id
-            and j.status in {"cancelled", "downloaded"}
+            and j.status in target_statuses
             and j.active_transfers == 0
         ]
         for job in to_remove:
             self._jobs.pop(job.id, None)
-            _remove_dir_silent(self.job_dir(job.id))
+            if not self._has_active_task(job.id):
+                await asyncio.to_thread(_remove_dir_silent, self.job_dir(job.id))
             await self._push_session(session_id, "job_removed", {"id": job.id})
         await self._prune_empty_playlists(session_id)
         return len(to_remove)
@@ -1786,15 +2013,12 @@ class QueueManager:
     async def expire_job(self, job: DownloadJob) -> None:
         if job.active_transfers > 0:
             return
-        if (
-            job.id in self._active_downloads
-            or job.id in self._active_clips
-            or job.id in self._active_transcodes
-        ):
+        if self._has_active_task(job.id):
             await self.cancel_job(job.session_id, job.id)
             await self._wait_for_active_task(job.id)
         self._jobs.pop(job.id, None)
-        _remove_dir_silent(self.job_dir(job.id))
+        if not self._has_active_task(job.id):
+            await asyncio.to_thread(_remove_dir_silent, self.job_dir(job.id))
         await self._push_session(job.session_id, "job_removed", {"id": job.id})
         await self._prune_empty_playlists(job.session_id)
 
@@ -1823,6 +2047,7 @@ class QueueManager:
                 + list(self._active_clips.values())
                 + list(self._active_transcodes.values())
                 + list(self._live_timers.values())
+                + list(self._background_tasks)
             )
             if not task.done()
         ]
@@ -1830,6 +2055,6 @@ class QueueManager:
             task.cancel()
         if tasks:
             try:
-                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.5)
             except asyncio.TimeoutError:
                 pass

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MediaMode = Literal["video", "audio"]
 VideoContainer = Literal["best", "mp4", "mkv", "webm"]
@@ -24,9 +25,48 @@ JobStatus = Literal[
 ]
 
 
+def _coerce_optional_duration(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+        return f if math.isfinite(f) and f > 0 else None
+    return None
+
+
+def _coerce_optional_index(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        idx = int(value)  # type: ignore[arg-type]
+        return idx if idx >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 class ProbeRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=4096)
     force_single: bool = False
+
+
+class PlaylistEntryInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    url: str = Field(..., min_length=1, max_length=4096)
+    title: str | None = Field(default=None, max_length=500)
+    thumbnail: str | None = Field(default=None, max_length=2048)
+    duration: float | None = None
+    index: int | None = None
+
+    @field_validator("duration", mode="before")
+    @classmethod
+    def _validate_duration(cls, v: object) -> float | None:
+        return _coerce_optional_duration(v)
+
+    @field_validator("index", mode="before")
+    @classmethod
+    def _validate_index(cls, v: object) -> int | None:
+        return _coerce_optional_index(v)
 
 
 class CreateDownloadRequest(BaseModel):
@@ -47,11 +87,16 @@ class CreateDownloadRequest(BaseModel):
     # Playlist options
     download_playlist: bool = False
     playlist_title: str | None = Field(default=None, max_length=300)
-    playlist_entries: list[dict] | None = Field(default=None, max_length=250)  # optional [{url, title, thumbnail, duration, index}]
+    playlist_entries: list[PlaylistEntryInput] | None = Field(default=None, max_length=250)
     # Optional pre-probed metadata to show immediately in queue
     title: str | None = Field(default=None, max_length=500)
     thumbnail: str | None = Field(default=None, max_length=2048)
     duration: float | None = None
+
+    @field_validator("duration", mode="before")
+    @classmethod
+    def _validate_duration(cls, v: object) -> float | None:
+        return _coerce_optional_duration(v)
 
 
 class TranscodeRequest(BaseModel):
@@ -98,6 +143,7 @@ class DownloadJob:
     status_detail: str | None = None
     title: str | None = None
     thumbnail: str | None = None
+    thumbnail_proxy: str | None = None
     duration: float | None = None
     source_duration: float | None = None
     from_live: bool = False
@@ -171,6 +217,7 @@ class DownloadJob:
             "status_detail": self.status_detail,
             "title": self.title or self.url,
             "thumbnail": self.thumbnail,
+            "thumbnail_proxy": self.thumbnail_proxy,
             "duration": self.duration,
             "source_duration": self.source_duration,
             "from_live": self.from_live,

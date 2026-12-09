@@ -42,6 +42,7 @@ const state = {
         max_live_duration_seconds: 14400,
         ready_ttl_seconds: 1800,
         cancelled_ttl_seconds: 3600,
+        max_playlist_entries: 250,
     },
     cookies: { shared: [], private: [] },
     eventSource: null,
@@ -351,27 +352,22 @@ function showToast(message) {
     setTimeout(() => el.remove(), 3500);
 }
 
-function bindThumbFallback(imgEl, placeholderEl, rawUrl) {
-    if (!rawUrl) {
+function bindThumbFallback(imgEl, placeholderEl, proxyUrl) {
+    if (!proxyUrl || !proxyUrl.startsWith("/api/thumbnail?")) {
+        imgEl.removeAttribute("src");
         imgEl.classList.add("hidden");
         placeholderEl.classList.remove("hidden");
         return;
     }
-    let triedProxy = false;
     imgEl.onload = () => {
         imgEl.classList.remove("hidden");
         placeholderEl.classList.add("hidden");
     };
     imgEl.onerror = () => {
-        if (!triedProxy) {
-            triedProxy = true;
-            imgEl.src = `/api/thumbnail?url=${encodeURIComponent(rawUrl)}`;
-        } else {
-            imgEl.classList.add("hidden");
-            placeholderEl.classList.remove("hidden");
-        }
+        imgEl.classList.add("hidden");
+        placeholderEl.classList.remove("hidden");
     };
-    imgEl.src = rawUrl;
+    imgEl.src = proxyUrl;
 }
 
 // ── Theme Management ──────────────────────────────────────────────────────
@@ -567,6 +563,11 @@ function updateLiveDurationWarning() {
     }
 }
 
+function getMaxPlaylistBatch() {
+    const val = Number(state.settings?.max_playlist_entries);
+    return Number.isFinite(val) && val > 0 ? Math.floor(val) : 250;
+}
+
 function getSelectedPlaylistEntries() {
     if (!state.probeData || !state.probeData.playlist) return [];
     const checks = document.querySelectorAll(".playlist-entry-checkbox:checked");
@@ -575,9 +576,23 @@ function getSelectedPlaylistEntries() {
 }
 
 function updatePlaylistSelectionSummary() {
-    const total = state.probeData?.playlist?.entries?.length || 0;
-    const selected = getSelectedPlaylistEntries().length;
-    $("playlist-selected-summary").textContent = `${selected} of ${total} videos selected`;
+    const entries = state.probeData?.playlist?.entries || [];
+    const total = entries.length;
+    const totalAvailable = state.probeData?.playlist?.total_count || total;
+    const maxBatch = getMaxPlaylistBatch();
+    const checks = [...document.querySelectorAll(".playlist-entry-checkbox")];
+    const selected = checks.filter((cb) => cb.checked).length;
+    const atLimit = selected >= maxBatch;
+    for (const cb of checks) {
+        cb.disabled = !cb.checked && atLimit;
+    }
+    let text = `${selected} of ${total} videos selected`;
+    if (total > maxBatch) {
+        text += ` (max ${maxBatch} per batch)`;
+    } else if (totalAvailable > total) {
+        text += ` (showing first ${total} of ${totalAvailable})`;
+    }
+    $("playlist-selected-summary").textContent = text;
     updateSubmitLabel();
 }
 
@@ -618,7 +633,7 @@ function renderProbePreview() {
         durBadge.textContent = `${pl.count} items`;
         durBadge.classList.remove("hidden");
         liveBadge.classList.add("hidden");
-        bindThumbFallback(thumbEl, phEl, pl.thumbnail);
+        bindThumbFallback(thumbEl, phEl, pl.thumbnail_proxy);
         setResolutionOptions(null, null);
 
         // Hide clip & live drawers for full playlists
@@ -626,18 +641,19 @@ function renderProbePreview() {
         setDrawerOpen("toggle-clip-btn", "clip-drawer", false);
         setDrawerOpen("toggle-live-btn", "live-drawer", false);
 
-        // Render entries list
+        // Render entries list (auto-selecting up to the per-batch maximum)
         entriesWrap.classList.remove("hidden");
         const listEl = $("playlist-entries-list");
         listEl.innerHTML = "";
-        for (const entry of pl.entries) {
+        const maxBatch = getMaxPlaylistBatch();
+        pl.entries.forEach((entry, i) => {
             const row = document.createElement("label");
             row.className = "playlist-entry-row";
 
             const cb = document.createElement("input");
             cb.type = "checkbox";
             cb.className = "playlist-entry-checkbox";
-            cb.checked = true;
+            cb.checked = i < maxBatch;
             cb.dataset.index = String(entry.index);
             cb.addEventListener("change", updatePlaylistSelectionSummary);
 
@@ -657,7 +673,7 @@ function renderProbePreview() {
                 row.appendChild(dur);
             }
             listEl.appendChild(row);
-        }
+        });
         updatePlaylistSelectionSummary();
     } else if (data.single) {
         entriesWrap.classList.add("hidden");
@@ -671,7 +687,7 @@ function renderProbePreview() {
         if (data.cookies_applied) metaParts.push("Cookies active");
         $("preview-meta").textContent = metaParts.join(" · ");
 
-        bindThumbFallback(thumbEl, phEl, s.thumbnail);
+        bindThumbFallback(thumbEl, phEl, s.thumbnail_proxy);
         setResolutionOptions(s.resolutions, s.best_video_size);
 
         if (s.is_live) {
@@ -830,7 +846,13 @@ function formatTelemetryText(job) {
         if (job.speed) parts.push(`${formatBytes(job.speed)}/s`);
         if (job.max_duration_seconds) parts.push(`cap ${formatDuration(job.max_duration_seconds)}`);
     } else if (job.status === "processing") {
-        parts.push("Finalizing / merging media with ffmpeg…");
+        if (isClip && Number.isFinite(job.progress) && job.progress < 100) {
+            parts.push(job.exact_cut ? "Clipping & re-encoding" : "Clipping media");
+            parts.push(`${job.progress.toFixed(1)}%`);
+            if (job.transcode_speed) parts.push(job.transcode_speed);
+        } else {
+            parts.push(job.status_detail || "Finalizing / merging media with ffmpeg…");
+        }
     } else if (job.status === "transcoding") {
         const presetLabel = job.transcode_preset === "compact" ? "HEVC Compact" : "HEVC Balanced";
         parts.push(`Transcoding (${presetLabel})`);
@@ -864,15 +886,16 @@ function patchProgressInPlace(job) {
     if (
         card.dataset.status !== job.status ||
         card.dataset.title !== (job.title || job.url) ||
-        card.dataset.thumb !== (job.thumbnail || "") ||
+        card.dataset.thumb !== (job.thumbnail_proxy || "") ||
         card.dataset.duration !== durKey ||
         !["starting", "downloading", "recording", "processing", "transcoding"].includes(job.status)
     ) {
         return false;
     }
     const fill = card.querySelector(".progress-fill");
-    if (fill && ["downloading", "transcoding"].includes(job.status)) {
-        if (Number.isFinite(job.progress)) {
+    const isClipProcessing = job.status === "processing" && (job.clip_start != null || job.clip_end != null);
+    if (fill && (["downloading", "transcoding"].includes(job.status) || isClipProcessing)) {
+        if (Number.isFinite(job.progress) && (!isClipProcessing || job.progress < 100)) {
             fill.classList.remove("indeterminate");
             fill.style.width = `${Math.max(0, Math.min(100, job.progress))}%`;
         } else {
@@ -893,7 +916,7 @@ function createJobCard(job) {
     card.dataset.jobId = job.id;
     card.dataset.status = job.status;
     card.dataset.title = job.title || job.url;
-    card.dataset.thumb = job.thumbnail || "";
+    card.dataset.thumb = job.thumbnail_proxy || "";
     card.dataset.duration = job.duration ? String(Math.round(job.duration)) : "";
 
     // Thumbnail
@@ -909,7 +932,7 @@ function createJobCard(job) {
         ? '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>'
         : '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
     thumbWrap.append(img, ph);
-    bindThumbFallback(img, ph, job.thumbnail);
+    bindThumbFallback(img, ph, job.thumbnail_proxy);
 
     if (job.status === "recording") {
         const liveTag = document.createElement("span");
@@ -1005,7 +1028,13 @@ function createJobCard(job) {
         if (job.status === "recording") {
             fill.classList.add("recording");
         } else if (job.status === "processing") {
-            fill.classList.add("processing");
+            if (isClip && Number.isFinite(job.progress) && job.progress < 100) {
+                fill.style.width = `${Math.max(0, Math.min(100, job.progress))}%`;
+            } else if (isClip) {
+                fill.classList.add("indeterminate");
+            } else {
+                fill.classList.add("processing");
+            }
         } else if (job.status === "transcoding") {
             fill.classList.add("transcoding");
             if (Number.isFinite(job.progress)) {
@@ -1091,21 +1120,21 @@ function createJobCard(job) {
         stopSaveBtn.type = "button";
         stopSaveBtn.className = "btn btn-success btn-sm";
         stopSaveBtn.textContent = "Stop & Save";
-        stopSaveBtn.onclick = () => apiAction(`/api/downloads/${job.id}/stop-save`, "POST");
+        stopSaveBtn.onclick = () => apiAction(`/api/downloads/${encodeURIComponent(job.id)}/stop-save`, "POST");
         actions.appendChild(stopSaveBtn);
 
         const cancelBtn = document.createElement("button");
         cancelBtn.type = "button";
         cancelBtn.className = "btn btn-danger-soft btn-sm";
         cancelBtn.textContent = "Cancel";
-        cancelBtn.onclick = () => apiAction(`/api/downloads/${job.id}/cancel`, "POST");
+        cancelBtn.onclick = () => apiAction(`/api/downloads/${encodeURIComponent(job.id)}/cancel`, "POST");
         actions.appendChild(cancelBtn);
     } else if (["queued", "starting", "downloading", "processing", "transcoding"].includes(job.status)) {
         const cancelBtn = document.createElement("button");
         cancelBtn.type = "button";
         cancelBtn.className = "btn btn-danger-soft btn-sm";
         cancelBtn.textContent = "Cancel";
-        cancelBtn.onclick = () => apiAction(`/api/downloads/${job.id}/cancel`, "POST");
+        cancelBtn.onclick = () => apiAction(`/api/downloads/${encodeURIComponent(job.id)}/cancel`, "POST");
         actions.appendChild(cancelBtn);
     } else if (job.status === "ready" || job.status === "downloaded") {
         const isDownloaded = job.status === "downloaded";
@@ -1155,7 +1184,7 @@ function createJobCard(job) {
                     opt.onclick = () => {
                         state.openTranscodeMenuId = null;
                         renderQueue({ force: true });
-                        apiAction(`/api/downloads/${job.id}/transcode`, "POST", { preset });
+                        apiAction(`/api/downloads/${encodeURIComponent(job.id)}/transcode`, "POST", { preset });
                     };
                     return opt;
                 };
@@ -1194,7 +1223,7 @@ function createJobCard(job) {
         dismissBtn.onclick = () => {
             if (state.openClipCardId === job.id) state.openClipCardId = null;
             state.clipDrafts.delete(job.id);
-            apiAction(`/api/downloads/${job.id}`, "DELETE");
+            apiAction(`/api/downloads/${encodeURIComponent(job.id)}`, "DELETE");
         };
         actions.appendChild(dismissBtn);
     } else if (job.status === "cancelled" || job.status === "failed") {
@@ -1203,7 +1232,7 @@ function createJobCard(job) {
             resumeBtn.type = "button";
             resumeBtn.className = "btn btn-primary btn-sm";
             resumeBtn.textContent = job.resumable ? "Resume" : (job.status === "failed" ? "Retry" : "Restart");
-            resumeBtn.onclick = () => apiAction(`/api/downloads/${job.id}/resume`, "POST");
+            resumeBtn.onclick = () => apiAction(`/api/downloads/${encodeURIComponent(job.id)}/resume`, "POST");
             actions.appendChild(resumeBtn);
         }
 
@@ -1211,7 +1240,7 @@ function createJobCard(job) {
         dismissBtn.type = "button";
         dismissBtn.className = "btn btn-ghost btn-sm";
         dismissBtn.textContent = "Dismiss";
-        dismissBtn.onclick = () => apiAction(`/api/downloads/${job.id}`, "DELETE");
+        dismissBtn.onclick = () => apiAction(`/api/downloads/${encodeURIComponent(job.id)}`, "DELETE");
         actions.appendChild(dismissBtn);
     }
 
@@ -1454,7 +1483,7 @@ function createPlaylistCard(group, jobs) {
         cancelAll.type = "button";
         cancelAll.className = "btn btn-danger-soft btn-sm";
         cancelAll.textContent = "Cancel all";
-        cancelAll.onclick = () => apiAction(`/api/playlists/${group.id}/cancel`, "POST");
+        cancelAll.onclick = () => apiAction(`/api/playlists/${encodeURIComponent(group.id)}/cancel`, "POST");
         actions.appendChild(cancelAll);
     }
 
@@ -1462,7 +1491,7 @@ function createPlaylistCard(group, jobs) {
     dismissAll.type = "button";
     dismissAll.className = "btn btn-ghost btn-sm";
     dismissAll.textContent = "Dismiss all";
-    dismissAll.onclick = () => apiAction(`/api/playlists/${group.id}`, "DELETE");
+    dismissAll.onclick = () => apiAction(`/api/playlists/${encodeURIComponent(group.id)}`, "DELETE");
     actions.appendChild(dismissAll);
 
     header.append(titleRow, actions);
@@ -1496,9 +1525,9 @@ function queueSignature(jobsMap, playlistsMap) {
     const jobs = [...jobsMap.values()]
         .sort((a, b) => a.id.localeCompare(b.id))
         .map((j) => [
-            j.id, j.status, j.status_detail || "", j.title || "", j.thumbnail || "",
+            j.id, j.status, j.status_detail || "", j.title || "", j.thumbnail_proxy || "",
             j.duration || 0, j.source_duration || 0, j.from_live ? 1 : 0, j.progress ?? "", j.downloaded_bytes || 0, j.total_bytes || 0,
-            j.full_video_bytes || 0, j.speed || 0, j.eta ?? "", j.final_size || 0,
+            j.full_video_bytes || 0, j.speed || 0, j.eta ?? "", j.elapsed_recording ?? "", j.final_size || 0,
             j.original_size || 0, j.filename || "", j.has_original ? 1 : 0,
             j.transcoded_preset || "", j.transcode_speed || "", j.resumable ? 1 : 0,
             j.error || "", j.playlist_group_id || "", j.clip_start ?? "", j.clip_end ?? "",
@@ -1817,6 +1846,8 @@ function inferCookieFilename(rawText) {
 // ── SSE Connection ────────────────────────────────────────────────────────
 
 let sseFallbackTimer = null;
+let sseReconnectTimer = null;
+let sseReconnectDelayMs = 2000;
 
 function stopSseFallback() {
     if (sseFallbackTimer) {
@@ -1825,11 +1856,37 @@ function stopSseFallback() {
     }
 }
 
+function stopSseReconnect() {
+    if (sseReconnectTimer) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
+    }
+}
+
+function scheduleSseReconnect() {
+    if (sseReconnectTimer) return;
+    const delay = sseReconnectDelayMs;
+    sseReconnectDelayMs = Math.min(15000, Math.round(sseReconnectDelayMs * 1.8));
+    sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = null;
+        connectSSE();
+    }, delay);
+}
+
 function applyQueueSnapshot(snap, { forceIfEmpty = false } = {}) {
     const nextPlaylists = new Map();
     const nextJobs = new Map();
     for (const pl of snap.playlists || []) nextPlaylists.set(pl.id, pl);
     for (const job of snap.jobs || []) nextJobs.set(job.id, job);
+    // Prune stale client-side UI state for removed jobs/playlists
+    for (const jobId of [...state.clipDrafts.keys()]) {
+        if (!nextJobs.has(jobId)) state.clipDrafts.delete(jobId);
+    }
+    for (const gid of [...state.collapsedPlaylists]) {
+        if (!nextPlaylists.has(gid)) state.collapsedPlaylists.delete(gid);
+    }
+    if (state.openClipCardId && !nextJobs.has(state.openClipCardId)) state.openClipCardId = null;
+    if (state.openTranscodeMenuId && !nextJobs.has(state.openTranscodeMenuId)) state.openTranscodeMenuId = null;
     if (snap.settings) {
         state.settings = snap.settings;
         renderSettings();
@@ -1854,18 +1911,25 @@ function startSseFallback() {
 }
 
 function connectSSE() {
+    stopSseReconnect();
     if (state.eventSource) state.eventSource.close();
     const es = new EventSource("/api/events");
     state.eventSource = es;
 
     es.onopen = () => {
+        sseReconnectDelayMs = 2000;
         $("sse-status").classList.add("hidden");
         stopSseFallback();
+        stopSseReconnect();
     };
 
     es.onerror = () => {
         $("sse-status").classList.remove("hidden");
         startSseFallback();
+        // If server returned 503/429 (e.g. restart), browser permanently transitions EventSource to CLOSED
+        if (es.readyState === EventSource.CLOSED) {
+            scheduleSseReconnect();
+        }
     };
 
     es.addEventListener("snapshot", (e) => {
@@ -2202,18 +2266,22 @@ function setupEventListeners() {
         };
     });
     $("playlist-select-all").onclick = () => {
-        document.querySelectorAll(".playlist-entry-checkbox").forEach((cb) => { cb.checked = true; });
+        const maxBatch = getMaxPlaylistBatch();
+        const boxes = [...document.querySelectorAll(".playlist-entry-checkbox")];
+        boxes.forEach((cb, i) => { cb.checked = i < maxBatch; });
         updatePlaylistSelectionSummary();
+        if (boxes.length > maxBatch) {
+            showToast(`Selected first ${maxBatch} items (maximum per batch)`);
+        }
     };
     $("playlist-deselect-all").onclick = () => {
         document.querySelectorAll(".playlist-entry-checkbox").forEach((cb) => { cb.checked = false; });
         updatePlaylistSelectionSummary();
     };
 
-    // Clear finished button
+    // Clear finished button (single bulk server request instead of N parallel DELETEs)
     $("clear-finished-btn").onclick = async () => {
-        const targets = [...state.jobs.values()].filter((j) => ["downloaded", "cancelled", "failed"].includes(j.status));
-        await Promise.all(targets.map((j) => apiAction(`/api/downloads/${j.id}`, "DELETE")));
+        await apiAction("/api/session/cleanup-ephemeral?include_failed=true", "POST");
     };
 
     // Settings actions

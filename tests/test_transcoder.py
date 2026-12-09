@@ -28,6 +28,8 @@ def test_compute_scale_filter_landscape_and_vertical():
     assert compute_scale_filter(640, 360, 720) is None
     # Odd dimensions -> forced even
     assert compute_scale_filter(641, 361, 720) == "scale=640:360"
+    # Unknown dimensions -> enforces even height as well as width
+    assert compute_scale_filter(None, None, 1080) == "scale=trunc(oh*a/2)*2:trunc(min(1080\\,ih)/2)*2"
 
 
 def test_build_ffmpeg_command_hevc_opus(tmp_path: Path):
@@ -39,6 +41,7 @@ def test_build_ffmpeg_command_hevc_opus(tmp_path: Path):
     assert "128k" in cmd_bal
     assert "24" in cmd_bal
     assert "pools=2:log-level=error" in cmd_bal
+    assert "-map" in cmd_bal and "0:V:0" in cmd_bal  # excludes attached cover art streams
     assert "-vf" not in cmd_bal  # already 1080p
 
     cmd_cmp = build_ffmpeg_transcode_command(tmp_path / "in.mp4", tmp_path / "out.mp4", "compact", media, threads=0)
@@ -147,3 +150,22 @@ async def test_ffprobe_media_missing_binary_returns_empty_probe(tmp_path: Path, 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _raise_not_found)
     probe = await ffprobe_media(tmp_path / "missing.mp4")
     assert probe == MediaProbe(duration=None, width=None, height=None, has_audio=True)
+
+
+@pytest.mark.asyncio
+async def test_ffmpeg_runner_enforces_timeout_and_cleans_temp(tmp_path: Path):
+    import sys
+    from app.transcoder import _run_ffmpeg_with_progress
+
+    temp_out = tmp_path / ".transcoding-test.mp4"
+    temp_out.write_bytes(b"partial")
+    cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    with pytest.raises(RuntimeError, match="timed out"):
+        await _run_ffmpeg_with_progress(
+            cmd,
+            temp_out,
+            total_duration=10.0,
+            error_label="ffmpeg transcode",
+            timeout_seconds=0.3,
+        )
+    assert not temp_out.exists()

@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import hashlib
+import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import signal
 import socket
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
-from urllib.parse import urlparse
+from typing import Collection, Literal
+from urllib.parse import quote, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +47,93 @@ SITE_ALIASES: dict[str, str] = {
     "new.reddit.com": "reddit.com",
 }
 
+# Common 2-label ccTLD & multi-tenant hosting suffixes that must never be collapsed
+# into a shared site key or accepted as a standalone cookie domain.
+MULTI_LABEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "gov.uk",
+        "me.uk",
+        "net.uk",
+        "com.au",
+        "net.au",
+        "org.au",
+        "edu.au",
+        "gov.au",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "ac.jp",
+        "go.jp",
+        "co.nz",
+        "org.nz",
+        "net.nz",
+        "co.kr",
+        "or.kr",
+        "go.kr",
+        "com.br",
+        "net.br",
+        "org.br",
+        "gov.br",
+        "com.cn",
+        "net.cn",
+        "org.cn",
+        "com.mx",
+        "com.tw",
+        "com.hk",
+        "com.sg",
+        "co.in",
+        "org.in",
+        "net.in",
+        "co.za",
+        "org.za",
+        "gouv.fr",
+        "gv.at",
+        "co.at",
+        "or.at",
+        "github.io",
+        "gitlab.io",
+        "vercel.app",
+        "netlify.app",
+        "pages.dev",
+        "workers.dev",
+        "cloudfront.net",
+        "amazonaws.com",
+        "herokuapp.com",
+        "appspot.com",
+        "azurewebsites.net",
+        "blogspot.com",
+        "wordpress.com",
+        "tumblr.com",
+        "firebaseapp.com",
+        "web.app",
+        "fly.dev",
+        "onrender.com",
+        "railway.app",
+        "ngrok.io",
+        "ngrok-free.app",
+        "trycloudflare.com",
+    }
+)
+
 TIMESTAMP_RE = re.compile(
     r"^(?:(?P<h>\d+):)?(?P<m>\d{1,2}):(?P<s>\d{1,2}(?:\.\d+)?)$|^(?P<sec>\d+(?:\.\d+)?)$"
+)
+MAX_TIMESTAMP_SECONDS = 7 * 86400.0  # 7 days
+
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+# Dedicated bounded executor for blocking DNS validation so slow authoritative DNS
+# cannot exhaust asyncio's global default ThreadPoolExecutor.
+_DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="dns-validate")
+DNS_LOOKUP_TIMEOUT_SECONDS = 8.0
+
+_INTERNAL_PROXY_RE = re.compile(r"https?://ytdlp:[^@\s]+@127\.0\.0\.1:\d+")
+_INTERNAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9._~:/-])(?:/(?:data|downloads|opt/yt-dlp|cookies|app|tmp))/[^\s'\":,;)\]]+"
 )
 
 
@@ -70,6 +162,50 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
+def _env_csv(name: str) -> tuple[str, ...]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return ()
+    items = [item.strip().lower() for item in raw.split(",") if item.strip()]
+    return tuple(dict.fromkeys(items))
+
+
+def write_private_file(path: Path, data: bytes | str, mode: int = 0o600) -> None:
+    """Atomically write a file created directly with restricted permissions (no 0o644 TOCTOU window)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = data.encode("utf-8") if isinstance(data, str) else data
+    tmp = path.parent / f".{path.name}-{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def sanitize_error_text(text: str, *, extra_redactions: Collection[str] = ()) -> str:
+    """Strip internal proxy credentials and container filesystem paths from client-facing errors."""
+    if not text:
+        return ""
+    cleaned = _INTERNAL_PROXY_RE.sub("<internal-proxy>", text)
+    for secret in extra_redactions:
+        if secret:
+            cleaned = cleaned.replace(secret, "<redacted>")
+    cleaned = _INTERNAL_PATH_RE.sub("<internal-path>", cleaned)
+    return cleaned
+
+
 @dataclass(frozen=True)
 class AppConfig:
     port: int
@@ -93,6 +229,11 @@ class AppConfig:
     log_level: str
     allow_private_urls: bool = False
     allow_settings_update: bool = True
+    max_download_filesize_mb: int = 16384
+    min_free_disk_mb: int = 256
+    transcode_timeout_seconds: int = 7200
+    allowed_hosts: tuple[str, ...] = ()
+    forwarded_allow_ips: str = "127.0.0.1"
 
     @property
     def config_dir(self) -> Path:
@@ -131,6 +272,10 @@ class AppConfig:
             self.tmp_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.session_cookies_dir, 0o700)
+        except OSError:
+            pass
 
 
 def load_config() -> AppConfig:
@@ -163,6 +308,11 @@ def load_config() -> AppConfig:
         log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
         allow_private_urls=_env_bool("ALLOW_PRIVATE_URLS", False),
         allow_settings_update=_env_bool("ALLOW_SETTINGS_UPDATE", True),
+        max_download_filesize_mb=_env_int("MAX_DOWNLOAD_FILESIZE_MB", 16384, minimum=0),
+        min_free_disk_mb=_env_int("MIN_FREE_DISK_MB", 256, minimum=0),
+        transcode_timeout_seconds=_env_int("TRANSCODE_TIMEOUT_SECONDS", 7200, minimum=60),
+        allowed_hosts=_env_csv("ALLOWED_HOSTS"),
+        forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1").strip() or "127.0.0.1",
     )
     cfg.ensure_directories()
     return cfg
@@ -212,10 +362,7 @@ class SettingsStore:
         return settings
 
     def _save(self, settings: ServerSettings) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.parent / f".settings-{uuid.uuid4().hex}.tmp"
-        tmp.write_text(json.dumps(settings.to_dict(), indent=2), encoding="utf-8")
-        os.replace(tmp, self._path)
+        write_private_file(self._path, json.dumps(settings.to_dict(), indent=2), mode=0o600)
 
     def get(self) -> ServerSettings:
         return self._settings
@@ -232,18 +379,39 @@ def is_valid_http_url(url: str) -> bool:
     if not isinstance(url, str):
         return False
     url = url.strip()
-    if not url or len(url) > 4096 or any(ch in url for ch in "\r\n\x00"):
+    if not url or len(url) > 4096 or any(ch in url for ch in "\r\n\x00\t"):
         return False
     try:
         parsed = urlparse(url)
+        port = parsed.port
     except ValueError:
         return False
-    return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return True
 
 
 def is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.scope_id is not None:
+            return False
+        if ip.ipv4_mapped is not None:
+            return is_public_ip(ip.ipv4_mapped)
+        if ip in _NAT64_LOCAL_USE:
+            return False
+        if ip in _NAT64_WELL_KNOWN:
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return is_public_ip(embedded)
+        if ip.sixtofour is not None and not is_public_ip(ip.sixtofour):
+            return False
+        if ip.teredo is not None:
+            teredo_server, teredo_client = ip.teredo
+            if not is_public_ip(teredo_server) or not is_public_ip(teredo_client):
+                return False
     return (
         ip.is_global
         and not ip.is_private
@@ -255,17 +423,37 @@ def is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def validate_url_target(url: str, *, allow_private: bool = False) -> list[str]:
+def validate_url_target(
+    url: str,
+    *,
+    allow_private: bool = False,
+    allowed_ports: Collection[int] | None = None,
+) -> list[str]:
     """Validate an HTTP(S) URL and, unless allow_private=True, verify all resolved IPs are public."""
     if not is_valid_http_url(url):
         raise ValueError("Please enter a valid HTTP or HTTPS URL.")
-    if allow_private:
-        return []
     parsed = urlparse(url.strip())
     host = parsed.hostname
     if not host:
         raise ValueError("Please enter a valid HTTP or HTTPS URL.")
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    if not (1 <= port <= 65535):
+        raise ValueError("Invalid URL port.")
+    if allowed_ports is not None and port not in allowed_ports:
+        raise ValueError("Disallowed URL port.")
+    if allow_private:
+        return []
+
+    # Fast-path IP literals without invoking DNS resolution
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if not is_public_ip(literal_ip):
+            raise ValueError("Private, loopback, or non-public URLs are blocked by server policy.")
+        return [str(literal_ip)]
+
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -287,21 +475,55 @@ def validate_url_target(url: str, *, allow_private: bool = False) -> list[str]:
     return resolved_ips
 
 
+async def validate_url_target_async(
+    url: str,
+    *,
+    allow_private: bool = False,
+    allowed_ports: Collection[int] | None = None,
+    timeout: float = DNS_LOOKUP_TIMEOUT_SECONDS,
+) -> list[str]:
+    """Run validate_url_target in a dedicated bounded DNS executor with a timeout."""
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(
+                _DNS_EXECUTOR,
+                lambda: validate_url_target(url, allow_private=allow_private, allowed_ports=allowed_ports),
+            ),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError as exc:
+        raise ValueError("Timed out resolving URL hostname.") from exc
+
+
 async def terminate_process_group(
     proc: asyncio.subprocess.Process,
     initial_sig: int = signal.SIGTERM,
     grace_seconds: float = 3.0,
 ) -> None:
-    """Gracefully terminate a process group, escalating SIGINT -> SIGTERM -> SIGKILL and reaping."""
+    """Gracefully terminate a process group, escalating SIGINT -> SIGTERM -> SIGKILL and always reaping."""
     if proc.returncode is not None:
         return
-    try:
-        os.killpg(proc.pid, initial_sig)
-    except OSError:
+
+    def _signal_group(sig: int) -> bool:
         try:
-            proc.send_signal(initial_sig)
+            os.killpg(proc.pid, sig)
+            return True
         except OSError:
-            return
+            try:
+                proc.send_signal(sig)
+                return True
+            except OSError:
+                return False
+
+    if not _signal_group(initial_sig):
+        # Child may have already exited before wait() updated returncode; always reap.
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            pass
+        return
+
     try:
         await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
         return
@@ -309,10 +531,7 @@ async def terminate_process_group(
         pass
 
     if initial_sig != signal.SIGTERM:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
+        _signal_group(signal.SIGTERM)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
             return
@@ -320,14 +539,30 @@ async def terminate_process_group(
             pass
 
     if initial_sig != signal.SIGKILL:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        if not _signal_group(signal.SIGKILL):
+            try:
+                proc.kill()
+            except OSError:
+                pass
     try:
         await asyncio.wait_for(proc.wait(), timeout=2.0)
     except Exception:
         pass
+
+
+def is_public_suffix(domain: str) -> bool:
+    """Return True if domain is a bare TLD or known multi-label public suffix."""
+    d = domain.lower().strip().strip(".")
+    if not d:
+        return True
+    parts = d.split(".")
+    if len(parts) < 2:
+        return True
+    if d in MULTI_LABEL_PUBLIC_SUFFIXES:
+        return True
+    if len(parts) == 2 and len(parts[-1]) == 2 and parts[-2] in {"co", "com", "org", "net", "gov", "ac"}:
+        return True
+    return False
 
 
 def normalize_site_key(url: str) -> str:
@@ -352,7 +587,9 @@ def normalize_site_key(url: str) -> str:
         two_part = ".".join(parts[-2:])
         if two_part in SITE_ALIASES:
             return SITE_ALIASES[two_part]
-        # Handle common 2-level ccTLDs like co.uk / com.au
+        if two_part in MULTI_LABEL_PUBLIC_SUFFIXES:
+            return ".".join(parts[-3:])
+        # Handle other common 2-level ccTLDs like co.xx / com.xx / org.xx / net.xx / gov.xx / ac.xx
         if len(parts[-1]) == 2 and parts[-2] in {"co", "com", "org", "net", "gov", "ac"}:
             return ".".join(parts[-3:])
         return two_part
@@ -363,10 +600,13 @@ def parse_timestamp_seconds(value: str | float | int | None) -> float | None:
     """Parse HH:MM:SS, MM:SS, or raw seconds into float seconds."""
     if value is None:
         return None
+    if isinstance(value, bool):
+        raise ValueError("Invalid timestamp value.")
     if isinstance(value, (int, float)):
-        if value < 0:
-            raise ValueError("Timestamp cannot be negative")
-        return float(value)
+        f = float(value)
+        if not math.isfinite(f) or f < 0 or f > MAX_TIMESTAMP_SECONDS:
+            raise ValueError("Timestamp out of allowed range.")
+        return f
     text = value.strip()
     if not text:
         return None
@@ -374,13 +614,19 @@ def parse_timestamp_seconds(value: str | float | int | None) -> float | None:
     if not match:
         raise ValueError(f"Invalid timestamp format: {value!r} (use HH:MM:SS, MM:SS, or seconds)")
     if match.group("sec") is not None:
-        return float(match.group("sec"))
+        val = float(match.group("sec"))
+        if not math.isfinite(val) or val > MAX_TIMESTAMP_SECONDS:
+            raise ValueError("Timestamp out of allowed range.")
+        return val
     hours = int(match.group("h") or 0)
     minutes = int(match.group("m"))
     seconds = float(match.group("s"))
     if minutes >= 60 or seconds >= 60:
         raise ValueError(f"Invalid timestamp value: {value!r}")
-    return hours * 3600 + minutes * 60 + seconds
+    total = hours * 3600 + minutes * 60 + seconds
+    if not math.isfinite(total) or total > MAX_TIMESTAMP_SECONDS:
+        raise ValueError("Timestamp out of allowed range.")
+    return total
 
 
 def format_timestamp(seconds: float) -> str:
@@ -392,3 +638,64 @@ def format_timestamp(seconds: float) -> str:
     if h > 0:
         return f"{h:02d}:{m:02d}:{s:02d}{frac}"
     return f"{m:02d}:{s:02d}{frac}"
+
+
+class ThumbnailSigner:
+    """Signs and verifies session-bound HMAC tokens for server-observed thumbnail URLs."""
+
+    MAX_OBSERVED = 4096
+    DEFAULT_TTL_SECONDS = 86400
+
+    def __init__(self, secret: bytes, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> None:
+        self._secret = secret
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._observed: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+    def _compute_sig(self, session_id: str, url: str, exp: int) -> str:
+        msg = f"{session_id}\n{exp}\n{url}".encode("utf-8")
+        return hmac.new(self._secret, msg, hashlib.sha256).hexdigest()[:32]
+
+    def sign_url(self, session_id: str, url: str, *, ttl_seconds: int | None = None) -> str:
+        clean = url.strip()
+        exp = int(time.time()) + (ttl_seconds if ttl_seconds is not None else self._ttl)
+        sig = self._compute_sig(session_id, clean, exp)
+        return f"/api/thumbnail?url={quote(clean, safe='')}&exp={exp}&sig={sig}"
+
+    def register_and_sign(self, session_id: str, url: str | None) -> str | None:
+        if not url or not is_valid_http_url(url):
+            return None
+        clean = url.strip()
+        now = time.monotonic()
+        with self._lock:
+            key = (session_id, clean)
+            self._observed[key] = now + self._ttl
+            self._observed.move_to_end(key)
+            while len(self._observed) > self.MAX_OBSERVED:
+                self._observed.popitem(last=False)
+        return self.sign_url(session_id, clean)
+
+    def sign_if_observed(self, session_id: str, url: str | None) -> str | None:
+        if not url or not is_valid_http_url(url):
+            return None
+        clean = url.strip()
+        now = time.monotonic()
+        with self._lock:
+            key = (session_id, clean)
+            expires = self._observed.get(key)
+            if expires is None:
+                return None
+            if now > expires:
+                self._observed.pop(key, None)
+                return None
+            self._observed.move_to_end(key)
+        return self.sign_url(session_id, clean)
+
+    def verify(self, session_id: str, url: str, exp: int, sig: str) -> bool:
+        if not session_id or not url or not sig or len(sig) != 32:
+            return False
+        if exp < int(time.time()):
+            return False
+        expected = self._compute_sig(session_id, url.strip(), exp)
+        return hmac.compare_digest(sig, expected)
+

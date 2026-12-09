@@ -44,33 +44,17 @@ class CleanupWorker:
             logger.info("Startup sweep removed %d leftover download item(s)", removed)
         return removed
 
-    async def cleanup_once(self) -> dict[str, int]:
-        now = time.time()
-        expired_jobs = 0
+    def _sweep_disk_orphans_sync(
+        self,
+        now: float,
+        tracked_job_ids: set[str],
+        active_tmp: set[str],
+    ) -> int:
         orphan_dirs = 0
-
-        for job in list(self._queue.all_jobs()):
-            if job.active_transfers > 0:
-                continue
-            age = now - job.updated_at
-
-            if job.status in {"ready", "downloaded"} and age > self._config.ready_ttl_seconds:
-                await self._queue.expire_job(job)
-                expired_jobs += 1
-            elif job.status in {"cancelled", "failed"} and age > self._config.cancelled_ttl_seconds:
-                await self._queue.expire_job(job)
-                expired_jobs += 1
-            elif job.status in {"queued", "starting", "downloading", "recording", "processing", "transcoding"} and age > self._config.active_ttl_seconds:
-                logger.warning("Expiring stuck job %s (status=%s, age=%.0fs)", job.id, job.status, age)
-                await self._queue.expire_job(job)
-                expired_jobs += 1
-
-        # Sweep untracked orphan folders on disk
-        tracked = self._queue.tracked_job_ids()
         downloads_dir = self._config.downloads_dir
         if downloads_dir.is_dir():
             for entry in list(downloads_dir.iterdir()):
-                if entry.name in tracked:
+                if entry.name in tracked_job_ids:
                     continue
                 try:
                     mtime = entry.stat().st_mtime
@@ -85,7 +69,6 @@ class CleanupWorker:
 
         # Sweep stale probe/job temp files (protecting any actively referenced per-job files)
         tmp_dir = self._config.tmp_dir
-        active_tmp = self._queue.active_tmp_names()
         tmp_ttl = max(3600, self._config.active_ttl_seconds)
         if tmp_dir.is_dir():
             for entry in list(tmp_dir.iterdir()):
@@ -100,7 +83,37 @@ class CleanupWorker:
                 except OSError:
                     pass
 
-        stale_cookie_sessions = self._cookies.cleanup_stale_sessions(self._config.session_cookie_ttl_days)
+        return orphan_dirs
+
+    async def cleanup_once(self) -> dict[str, int]:
+        now = time.time()
+        expired_jobs = 0
+
+        for job in list(self._queue.all_jobs()):
+            if job.active_transfers > 0:
+                continue
+            age = now - job.updated_at
+
+            if job.status in {"ready", "downloaded"} and age > self._config.ready_ttl_seconds:
+                await self._queue.expire_job(job)
+                expired_jobs += 1
+            elif job.status in {"cancelled", "failed"} and age > self._config.cancelled_ttl_seconds:
+                await self._queue.expire_job(job)
+                expired_jobs += 1
+            elif (
+                job.status in {"queued", "starting", "downloading", "recording", "processing", "transcoding"}
+                and age > self._config.active_ttl_seconds
+            ):
+                logger.warning("Expiring stuck job %s (status=%s, age=%.0fs)", job.id, job.status, age)
+                await self._queue.expire_job(job)
+                expired_jobs += 1
+
+        tracked = self._queue.tracked_job_ids()
+        active_tmp = self._queue.active_tmp_names()
+        orphan_dirs = await asyncio.to_thread(self._sweep_disk_orphans_sync, now, tracked, active_tmp)
+        stale_cookie_sessions = await asyncio.to_thread(
+            self._cookies.cleanup_stale_sessions, self._config.session_cookie_ttl_days
+        )
 
         if expired_jobs or orphan_dirs or stale_cookie_sessions:
             logger.info(

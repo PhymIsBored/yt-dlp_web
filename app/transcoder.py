@@ -17,6 +17,11 @@ logger = logging.getLogger(__name__)
 
 PresetName = Literal["balanced", "compact"]
 
+MAX_FFPROBE_STDOUT_BYTES = 4 * 1024 * 1024  # 4 MB
+MAX_FFPROBE_STDERR_BYTES = 128 * 1024  # 128 KB
+DEFAULT_TRANSCODE_TIMEOUT_SECONDS = 7200.0
+DEFAULT_CLIP_TIMEOUT_SECONDS = 1800.0
+
 AUDIO_CODEC_ARGS: dict[str, list[str]] = {
     "mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
     "m4a": ["-c:a", "aac", "-b:a", "192k"],
@@ -65,6 +70,25 @@ class MediaProbe:
     has_audio: bool
 
 
+async def _read_bounded(stream: asyncio.StreamReader, max_bytes: int, *, raise_on_limit: bool = False) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if total + len(chunk) > max_bytes:
+            if raise_on_limit:
+                raise RuntimeError("Subprocess output exceeded memory limit.")
+            if total < max_bytes:
+                chunks.append(chunk[: max_bytes - total])
+                total = max_bytes
+            continue
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 async def ffprobe_media(filepath: Path) -> MediaProbe:
     cmd = [
         "ffprobe",
@@ -85,14 +109,26 @@ async def ffprobe_media(filepath: Path) -> MediaProbe:
         )
     except OSError:
         return MediaProbe(duration=None, width=None, height=None, has_audio=True)
+
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_task = asyncio.create_task(_read_bounded(proc.stdout, MAX_FFPROBE_STDOUT_BYTES, raise_on_limit=True))
+    stderr_task = asyncio.create_task(_read_bounded(proc.stderr, MAX_FFPROBE_STDERR_BYTES, raise_on_limit=False))
     try:
-        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-    except asyncio.TimeoutError:
+        stdout_b, _ = await asyncio.wait_for(asyncio.gather(stdout_task, stderr_task), timeout=30)
+        await proc.wait()
+    except (asyncio.TimeoutError, RuntimeError):
+        stdout_task.cancel()
+        stderr_task.cancel()
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         await terminate_process_group(proc, signal.SIGKILL, grace_seconds=1.0)
         return MediaProbe(duration=None, width=None, height=None, has_audio=True)
-    except asyncio.CancelledError:
+    except BaseException:
+        stdout_task.cancel()
+        stderr_task.cancel()
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         await terminate_process_group(proc, signal.SIGKILL, grace_seconds=1.0)
         raise
+
     if proc.returncode != 0:
         return MediaProbe(duration=None, width=None, height=None, has_audio=True)
 
@@ -117,7 +153,8 @@ async def ffprobe_media(filepath: Path) -> MediaProbe:
 
     for stream in data.get("streams") or []:
         codec_type = stream.get("codec_type")
-        if codec_type == "video" and width is None:
+        disposition = stream.get("disposition") or {}
+        if codec_type == "video" and not disposition.get("attached_pic") and width is None:
             w = stream.get("width")
             h = stream.get("height")
             if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
@@ -159,8 +196,8 @@ def _extract_stream_rotation(stream: dict) -> int | None:
 def compute_scale_filter(width: int | None, height: int | None, max_short_side: int) -> str | None:
     """Compute an even-dimension ffmpeg scale filter capping the short side without upscaling."""
     if not width or not height:
-        # Unknown dimensions: cap height conservatively and enforce even dimensions
-        return f"scale=trunc(oh*a/2)*2:min({max_short_side}\\,ih)"
+        # Unknown dimensions: cap height conservatively and enforce even width & height for yuv420p
+        return f"scale=trunc(oh*a/2)*2:trunc(min({max_short_side}\\,ih)/2)*2"
 
     short_side = min(width, height)
     if short_side <= max_short_side:
@@ -215,7 +252,7 @@ def build_ffmpeg_transcode_command(
         "-i",
         str(input_path),
         "-map",
-        "0:v:0",
+        "0:V:0",
     ]
     if media.has_audio:
         cmd.extend(["-map", "0:a:0?"])
@@ -244,10 +281,11 @@ async def _run_ffmpeg_with_progress(
     emit_interval: float = 0.35,
     compute_eta: bool = False,
     error_label: str = "ffmpeg",
+    timeout_seconds: float | None = DEFAULT_TRANSCODE_TIMEOUT_SECONDS,
     on_progress: Callable[[float | None, str | None, float | None], Awaitable[None]] | None = None,
     on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
 ) -> None:
-    """Spawn ffmpeg with `-progress pipe:1`, report progress, validate output, and clean up safely on error/cancel."""
+    """Spawn ffmpeg with `-progress pipe:1`, report progress, enforce timeout, validate output, and clean up safely."""
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -269,63 +307,101 @@ async def _run_ffmpeg_with_progress(
                 stderr_chunks.append(chunk)
 
     stderr_task = asyncio.create_task(_drain_stderr())
+    deadline = (time.monotonic() + timeout_seconds) if (timeout_seconds and timeout_seconds > 0) else None
+
+    async def _read_with_deadline(coro):
+        if deadline is None:
+            return await coro
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError()
+        return await asyncio.wait_for(coro, timeout=remaining)
 
     try:
         assert proc.stdout is not None
         out_time_us: int | None = None
         speed_str: str | None = None
         last_emit = 0.0
+        buf = b""
 
         while True:
-            raw_line = await proc.stdout.readline()
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            if key == "out_time_us":
-                try:
-                    out_time_us = int(val)
-                except ValueError:
-                    pass
-            elif key == "speed":
-                val = val.strip()
-                if val and val != "N/A":
-                    speed_str = val
-            elif key == "progress":
-                now = time.monotonic()
-                if val == "end" or now - last_emit >= emit_interval:
-                    last_emit = now
-                    pct: float | None = None
-                    eta: float | None = None
-                    if total_duration and out_time_us is not None and out_time_us >= 0:
-                        elapsed_media = out_time_us / 1_000_000.0
-                        pct = min(99.9 if val != "end" else 100.0, round(elapsed_media * 100.0 / total_duration, 1))
-                        if compute_eta and speed_str and speed_str.endswith("x"):
-                            try:
-                                spd = float(speed_str[:-1])
-                                if spd > 0:
-                                    eta = max(0.0, (total_duration - elapsed_media) / spd)
-                            except ValueError:
-                                pass
-                    if on_progress:
-                        await on_progress(pct, speed_str, eta)
+            chunk = await _read_with_deadline(proc.stdout.read(4096))
+            if not chunk:
+                lines_bytes = [buf] if buf else []
+                buf = b""
+            else:
+                buf += chunk
+                if b"\n" in buf or b"\r" in buf:
+                    parts = re.split(rb"[\r\n]+", buf)
+                    buf = parts.pop()
+                    lines_bytes = parts
+                elif len(buf) > 16384:
+                    lines_bytes = [buf]
+                    buf = b""
+                else:
+                    lines_bytes = []
 
-        rc = await proc.wait()
-        await stderr_task
+            for raw_line in lines_bytes:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if key == "out_time_us":
+                    try:
+                        out_time_us = int(val)
+                    except ValueError:
+                        pass
+                elif key == "speed":
+                    val = val.strip()
+                    if val and val != "N/A":
+                        speed_str = val
+                elif key == "progress":
+                    now = time.monotonic()
+                    if val == "end" or now - last_emit >= emit_interval:
+                        last_emit = now
+                        pct: float | None = None
+                        eta: float | None = None
+                        if total_duration and out_time_us is not None and out_time_us >= 0:
+                            elapsed_media = out_time_us / 1_000_000.0
+                            pct = min(
+                                99.9 if val != "end" else 100.0,
+                                round(elapsed_media * 100.0 / total_duration, 1),
+                            )
+                            if compute_eta and speed_str and speed_str.endswith("x"):
+                                try:
+                                    spd = float(speed_str[:-1])
+                                    if spd > 0:
+                                        eta = max(0.0, (total_duration - elapsed_media) / spd)
+                                except ValueError:
+                                    pass
+                        if on_progress:
+                            await on_progress(pct, speed_str, eta)
+
+            if not chunk:
+                break
+
+        rc = await _read_with_deadline(proc.wait())
+        await _read_with_deadline(stderr_task)
 
         if rc != 0:
             err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
             raise RuntimeError(err_text or f"{error_label} failed with exit code {rc}")
-        if not temp_out.is_file() or temp_out.stat().st_size == 0:
+        stat_ok = await asyncio.to_thread(lambda: temp_out.is_file() and temp_out.stat().st_size > 0)
+        if not stat_ok:
             raise RuntimeError(f"{error_label} finished without producing a valid media file.")
+    except asyncio.TimeoutError as exc:
+        if proc.returncode is None:
+            await terminate_process_group(proc, signal.SIGTERM, grace_seconds=3.0)
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+        await asyncio.to_thread(temp_out.unlink, True)
+        raise RuntimeError(f"{error_label} timed out after {int(timeout_seconds or 0)}s.") from exc
     except BaseException:
         if proc.returncode is None:
             await terminate_process_group(proc, signal.SIGTERM, grace_seconds=3.0)
         stderr_task.cancel()
         await asyncio.gather(stderr_task, return_exceptions=True)
-        temp_out.unlink(missing_ok=True)
+        await asyncio.to_thread(temp_out.unlink, True)
         raise
 
 
@@ -334,6 +410,7 @@ async def run_hevc_transcode(
     preset: PresetName,
     threads: int = 0,
     keep_source: bool = True,
+    timeout_seconds: float | None = DEFAULT_TRANSCODE_TIMEOUT_SECONDS,
     on_progress: Callable[[float | None, str | None, float | None], Awaitable[None]] | None = None,
     on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
 ) -> Path:
@@ -343,7 +420,7 @@ async def run_hevc_transcode(
 
     directory = input_path.parent
     temp_out = directory / f".transcoding-{preset}.mp4"
-    temp_out.unlink(missing_ok=True)
+    await asyncio.to_thread(temp_out.unlink, True)
 
     # Strip any prior [HEVC-...] tag if user re-transcodes
     stem = input_path.stem
@@ -363,12 +440,13 @@ async def run_hevc_transcode(
         emit_interval=0.35,
         compute_eta=True,
         error_label="ffmpeg transcode",
+        timeout_seconds=timeout_seconds,
         on_progress=on_progress,
         on_process_started=on_process_started,
     )
-    os.replace(temp_out, final_path)
+    await asyncio.to_thread(os.replace, temp_out, final_path)
     if not keep_source and final_path != input_path:
-        input_path.unlink(missing_ok=True)
+        await asyncio.to_thread(input_path.unlink, True)
     return final_path
 
 
@@ -381,6 +459,7 @@ async def run_local_clip(
     mode: Literal["video", "audio"] = "video",
     audio_format: Literal["mp3", "m4a", "opus"] = "opus",
     threads: int = 0,
+    timeout_seconds: float | None = DEFAULT_CLIP_TIMEOUT_SECONDS,
     on_progress: Callable[[float | None, str | None, float | None], Awaitable[None]] | None = None,
     on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
     label_start: float | None = None,
@@ -404,7 +483,7 @@ async def run_local_clip(
     elif media.duration is not None:
         clip_duration = max(0.1, media.duration - start_sec)
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(dest_dir.mkdir, parents=True, exist_ok=True)
     tag_start = start_sec if label_start is None else max(0.0, label_start)
     tag_end = end_sec if label_start is None else label_end
     start_tag = f"{int(tag_start // 60):02d}m{int(tag_start % 60):02d}s"
@@ -418,7 +497,7 @@ async def run_local_clip(
     base_stem = re.sub(r"\s*\[Clip [^\]]+\]$", "", source_path.stem).strip() or source_path.stem
     final_path = dest_dir / f"{base_stem} [Clip {start_tag}-{end_tag}]{ext}"
     temp_out = dest_dir / f".clipping{ext}"
-    temp_out.unlink(missing_ok=True)
+    await asyncio.to_thread(temp_out.unlink, True)
 
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
 
@@ -439,7 +518,7 @@ async def run_local_clip(
         if mode == "audio":
             cmd.extend(["-vn", *AUDIO_CODEC_ARGS[audio_format]])
         else:
-            cmd.extend(["-map", "0:v:0"])
+            cmd.extend(["-map", "0:V:0"])
             if media.has_audio:
                 cmd.extend(["-map", "0:a:0?"])
             scale_filter = compute_scale_filter(media.width, media.height, 8640)
@@ -459,7 +538,7 @@ async def run_local_clip(
         if mode == "audio":
             cmd.extend(["-vn", "-c:a", "copy"])
         else:
-            cmd.extend(["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero"])
+            cmd.extend(["-map", "0:V:0?", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero"])
             if ext == ".mp4":
                 cmd.extend(["-movflags", "+faststart"])
 
@@ -473,9 +552,10 @@ async def run_local_clip(
         emit_interval=0.3,
         compute_eta=False,
         error_label="ffmpeg clip",
+        timeout_seconds=timeout_seconds,
         on_progress=on_progress,
         on_process_started=on_process_started,
     )
-    os.replace(temp_out, final_path)
+    await asyncio.to_thread(os.replace, temp_out, final_path)
     out_probe = await ffprobe_media(final_path)
     return final_path, out_probe.duration or clip_duration
