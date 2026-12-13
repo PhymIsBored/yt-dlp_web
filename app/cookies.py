@@ -1,20 +1,20 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterable
+from contextlib import suppress
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.config import normalize_site_key
+from app.config import atomic_write, normalize_site_key
 
-logger = logging.getLogger(__name__)
-
-MAX_COOKIE_FILE_BYTES = 2 * 1024 * 1024  # 2 MB
+MAX_COOKIE_FILE_BYTES = 2 * 1024 * 1024
 MAX_COOKIES_PER_SESSION = 50
 MAX_COOKIE_UPLOAD_FILES = 20
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -32,8 +32,8 @@ class ParsedCookie:
 
 @dataclass
 class CookieFileInfo:
-    id: str  # "shared:<filename>" or "private:<filename>"
-    scope: str  # "shared" or "private"
+    id: str
+    scope: str
     filename: str
     domains: list[str]
     cookie_count: int
@@ -42,114 +42,94 @@ class CookieFileInfo:
     readonly: bool
 
     def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "scope": self.scope,
-            "filename": self.filename,
-            "domains": self.domains,
-            "cookie_count": self.cookie_count,
-            "size": self.size,
-            "enabled": self.enabled,
-            "readonly": self.readonly,
-        }
+        return asdict(self)
 
 
 def parse_netscape_cookies(content: str) -> list[ParsedCookie]:
-    """Parse valid Netscape cookies.txt entries (matching yt-dlp's YoutubeDLCookieJar)."""
     entries: list[ParsedCookie] = []
-    for raw_line in content.splitlines():
-        line = raw_line.rstrip("\r\n")
-        if not line.strip():
-            continue
+    for line in content.splitlines():
         is_httponly = line.startswith("#HttpOnly_")
-        if line.lstrip().startswith("#") and not is_httponly:
+        if not line.strip() or (line.lstrip().startswith("#") and not is_httponly):
             continue
-        effective = line[len("#HttpOnly_") :] if is_httponly else line
-        parts = effective.split("\t")
+        parts = line.removeprefix("#HttpOnly_").split("\t")
         if len(parts) != 7:
             continue
-        domain = parts[0].strip().lower()
-        include_subdomains = parts[1].strip().upper()
-        path = parts[2].strip()
-        secure = parts[3].strip().upper()
-        expires = parts[4].strip()
-        name = parts[5].strip()
-        if not domain or include_subdomains not in {"TRUE", "FALSE"} or secure not in {"TRUE", "FALSE"}:
-            continue
-        if not EXPIRES_RE.fullmatch(expires):
+        raw_dom, sub, path, secure, expires = (part.strip() for part in parts[:5])
+        sub, secure = sub.upper(), secure.upper()
+        if not raw_dom or not ({sub, secure} <= {"TRUE", "FALSE"}) or not EXPIRES_RE.fullmatch(expires):
             continue
         # Canonicalize fields yt-dlp's MozillaCookieJar is strict about (TRUE/FALSE case, -1 session expiry)
-        if expires == "-1":
-            expires = "0"
-        canonical_parts = [parts[0].strip(), include_subdomains, path, secure, expires, parts[5], parts[6]]
-        canonical_line = ("#HttpOnly_" if is_httponly else "") + "\t".join(canonical_parts)
-        entries.append(ParsedCookie(raw_line=canonical_line, domain=domain, path=path, name=name))
+        expires = "0" if expires == "-1" else expires
+        prefix = "#HttpOnly_" if is_httponly else ""
+        canonical = prefix + "\t".join((raw_dom, sub, path, secure, expires, parts[5], parts[6]))
+        entries.append(ParsedCookie(canonical, raw_dom.lower(), path, parts[5].strip()))
     return entries
 
 
 def extract_display_domains(entries: list[ParsedCookie], limit: int = 8) -> list[str]:
-    counts: dict[str, int] = {}
-    for entry in entries:
-        dom = entry.domain.lstrip(".")
-        if dom.startswith("www."):
-            dom = dom[4:]
-        parts = dom.split(".")
-        root = ".".join(parts[-2:]) if len(parts) >= 2 else dom
-        counts[root] = counts.get(root, 0) + 1
-    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    return [dom for dom, _ in ordered[:limit]]
+    counts = Counter(
+        ".".join(entry.domain.lstrip(".").removeprefix("www.").split(".")[-2:]) for entry in entries
+    )
+    return [dom for dom, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]]
 
 
 def _domain_matches_host(cookie_domain: str, target_host: str, target_site_key: str) -> bool:
-    cd = cookie_domain.lower().lstrip(".")
-    th = target_host.lower().lstrip(".")
+    cd, th = cookie_domain.lower().lstrip("."), target_host.lower().lstrip(".")
     if not cd or not th:
         return False
-    if th == cd or th.endswith("." + cd) or cd == target_site_key or cd.endswith("." + target_site_key):
-        return True
-    if target_site_key.endswith("." + cd):
-        return True
-    if target_site_key != "unknown" and normalize_site_key(f"https://{cd}") == target_site_key:
-        return True
-    return False
+    return (
+        th == cd or th.endswith(f".{cd}") or cd == target_site_key
+        or cd.endswith(f".{target_site_key}") or target_site_key.endswith(f".{cd}")
+        or (target_site_key != "unknown" and normalize_site_key(f"https://{cd}") == target_site_key)
+    )
 
 
 def sanitize_cookie_filename(original_name: str) -> str:
-    base = Path(original_name).name.strip()
-    if not base:
-        base = "cookies.txt"
-    stem = Path(base).stem or "cookies"
-    clean_stem = SAFE_NAME_RE.sub("_", stem).strip("._-") or "cookies"
-    clean_stem = clean_stem[:64]
-    return f"{clean_stem}.txt"
+    base = Path(original_name).name.strip() or "cookies.txt"
+    clean_stem = SAFE_NAME_RE.sub("_", Path(base).stem or "cookies").strip("._-") or "cookies"
+    return f"{clean_stem[:64]}.txt"
 
 
 def _iter_cookie_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
-    try:
+    with suppress(OSError):
         return [
-            p
-            for p in sorted(directory.iterdir(), key=lambda x: x.name.lower())
+            p for p in sorted(directory.iterdir(), key=lambda x: x.name.lower())
             if p.is_file() and not p.name.startswith(".") and p.suffix.lower() == ".txt"
         ]
-    except OSError:
-        return []
+    return []
+
+
+def _read_cookie_file(path: Path) -> tuple[int, list[ParsedCookie]] | None:
+    with suppress(OSError):
+        size = path.stat().st_size
+        if size <= MAX_COOKIE_FILE_BYTES:
+            return size, parse_netscape_cookies(path.read_text(encoding="utf-8", errors="replace"))
+    return None
+
+
+def _format_cookie_lines(raw_lines: Iterable[str]) -> str:
+    return "\n".join(["# Netscape HTTP Cookie File", *raw_lines]) + "\n"
+
+
+def _cookie_info(scope: str, filename: str, entries: list[ParsedCookie], size: int, enabled: bool) -> CookieFileInfo:
+    return CookieFileInfo(
+        id=f"{scope}:{filename}", scope=scope, filename=filename,
+        domains=extract_display_domains(entries), cookie_count=len(entries),
+        size=size, enabled=enabled, readonly=(scope == "shared"),
+    )
 
 
 def _validate_cookie_filename(filename: str) -> None:
     if (
-        not filename
-        or filename != os.path.basename(filename)
-        or filename.startswith(".")
-        or not filename.lower().endswith(".txt")
+        not filename or filename != os.path.basename(filename)
+        or filename.startswith(".") or not filename.lower().endswith(".txt")
     ):
         raise ValueError("Invalid cookie filename.")
 
 
 class CookieManager:
-    """Hybrid cookie store: shared read-only bind mount (/cookies) + private per-session uploads."""
-
     def __init__(self, shared_dir: Path, session_cookies_root: Path) -> None:
         self._shared_dir = shared_dir
         self._session_root = session_cookies_root
@@ -163,81 +143,55 @@ class CookieManager:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _prefs_path(self, session_id: str, *, create: bool = False) -> Path:
-        return self._session_dir(session_id, create=create) / ".prefs.json"
-
     def _load_prefs(self, session_id: str) -> dict[str, bool]:
-        path = self._prefs_path(session_id, create=False)
-        if not path.is_file():
-            return {}
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {str(k): bool(v) for k, v in data.items()}
-        except (OSError, ValueError):
-            pass
+        path = self._session_dir(session_id) / ".prefs.json"
+        if path.is_file():
+            with suppress(OSError, ValueError):
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {str(k): bool(v) for k, v in data.items()}
         return {}
 
-    def _save_prefs(self, session_id: str, prefs: dict[str, bool]) -> None:
-        path = self._prefs_path(session_id, create=True)
-        tmp = path.parent / f".prefs-{uuid.uuid4().hex}.tmp"
-        tmp.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+    def _update_pref(self, session_id: str, cookie_id: str, enabled: bool | None) -> None:
+        prefs = self._load_prefs(session_id)
+        if enabled is None:
+            prefs.pop(cookie_id, None)
+        else:
+            prefs[cookie_id] = enabled
+        path = self._session_dir(session_id, create=True) / ".prefs.json"
+        atomic_write(path, json.dumps(prefs, indent=2))
 
-    def _scan_dir(self, directory: Path, scope: str, prefs: dict[str, bool]) -> list[CookieFileInfo]:
-        results: list[CookieFileInfo] = []
+    def _scan_dir(self, directory: Path, scope: str, prefs: dict[str, bool]) -> list[dict]:
+        results: list[dict] = []
         for path in _iter_cookie_files(directory):
-            try:
-                size = path.stat().st_size
-                if size > MAX_COOKIE_FILE_BYTES:
-                    continue
-                content = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+            if (parsed := _read_cookie_file(path)) is None:
                 continue
-            entries = parse_netscape_cookies(content)
-            cookie_id = f"{scope}:{path.name}"
-            enabled = prefs.get(cookie_id, True)
-            results.append(
-                CookieFileInfo(
-                    id=cookie_id,
-                    scope=scope,
-                    filename=path.name,
-                    domains=extract_display_domains(entries),
-                    cookie_count=len(entries),
-                    size=size,
-                    enabled=enabled,
-                    readonly=(scope == "shared"),
-                )
-            )
+            size, entries = parsed
+            enabled = prefs.get(f"{scope}:{path.name}", True)
+            results.append(_cookie_info(scope, path.name, entries, size, enabled).to_dict())
         return results
 
     def list_cookies(self, session_id: str) -> dict[str, list[dict]]:
         prefs = self._load_prefs(session_id)
-        shared = self._scan_dir(self._shared_dir, "shared", prefs)
-        private = self._scan_dir(self._session_dir(session_id), "private", prefs)
         return {
-            "shared": [item.to_dict() for item in shared],
-            "private": [item.to_dict() for item in private],
+            "shared": self._scan_dir(self._shared_dir, "shared", prefs),
+            "private": self._scan_dir(self._session_dir(session_id), "private", prefs),
         }
 
     def save_private_cookie(self, session_id: str, original_filename: str, raw_bytes: bytes) -> CookieFileInfo:
-        if len(raw_bytes) == 0:
+        if not raw_bytes:
             raise ValueError("Uploaded cookie file is empty.")
         if len(raw_bytes) > MAX_COOKIE_FILE_BYTES:
             raise ValueError("Cookie file exceeds maximum allowed size (2 MB).")
         if b"\x00" in raw_bytes:
             raise ValueError("Uploaded file appears to be binary, not a Netscape cookies.txt file.")
-
         try:
             content = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
             content = raw_bytes.decode("latin-1")
-
         entries = parse_netscape_cookies(content)
         if not entries:
-            raise ValueError(
-                "No valid Netscape cookies found. Please export cookies in Netscape cookies.txt format."
-            )
+            raise ValueError("No valid Netscape cookies found. Please export cookies in Netscape cookies.txt format.")
 
         filename = sanitize_cookie_filename(original_filename)
         session_dir = self._session_dir(session_id, create=True)
@@ -245,141 +199,84 @@ class CookieManager:
         if not target.is_file() and len(_iter_cookie_files(session_dir)) >= MAX_COOKIES_PER_SESSION:
             raise ValueError(f"Maximum number of private cookie files per browser reached ({MAX_COOKIES_PER_SESSION}).")
 
-        # Normalize with canonical Netscape header
-        normalized_lines = ["# Netscape HTTP Cookie File"] + [e.raw_line for e in entries]
-        tmp = session_dir / f".upload-{uuid.uuid4().hex}.tmp"
-        tmp.write_text("\n".join(normalized_lines) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
-
-        cookie_id = f"private:{filename}"
-        prefs = self._load_prefs(session_id)
-        prefs[cookie_id] = True
-        self._save_prefs(session_id, prefs)
-
-        return CookieFileInfo(
-            id=cookie_id,
-            scope="private",
-            filename=filename,
-            domains=extract_display_domains(entries),
-            cookie_count=len(entries),
-            size=target.stat().st_size,
-            enabled=True,
-            readonly=False,
-        )
+        atomic_write(target, _format_cookie_lines(entry.raw_line for entry in entries), mode=0o600)
+        self._update_pref(session_id, f"private:{filename}", True)
+        return _cookie_info("private", filename, entries, target.stat().st_size, True)
 
     def delete_private_cookie(self, session_id: str, filename: str) -> bool:
         _validate_cookie_filename(filename)
-        session_dir = self._session_dir(session_id, create=False)
-        target = session_dir / filename
+        target = self._session_dir(session_id) / filename
         if not target.is_file():
             return False
         target.unlink()
-        prefs = self._load_prefs(session_id)
-        prefs.pop(f"private:{filename}", None)
-        self._save_prefs(session_id, prefs)
+        self._update_pref(session_id, f"private:{filename}", None)
         return True
 
     def set_cookie_enabled(self, session_id: str, cookie_id: str, enabled: bool) -> bool:
-        if ":" not in cookie_id:
-            raise ValueError("Invalid cookie identifier.")
-        scope, filename = cookie_id.split(":", 1)
-        if scope not in {"shared", "private"}:
+        scope, sep, filename = cookie_id.partition(":")
+        if not sep or scope not in {"shared", "private"}:
             raise ValueError("Invalid cookie identifier.")
         _validate_cookie_filename(filename)
-        base_dir = self._shared_dir if scope == "shared" else self._session_dir(session_id, create=False)
+        base_dir = self._shared_dir if scope == "shared" else self._session_dir(session_id)
         if not (base_dir / filename).is_file():
             return False
-        prefs = self._load_prefs(session_id)
-        prefs[cookie_id] = bool(enabled)
-        self._save_prefs(session_id, prefs)
+        self._update_pref(session_id, cookie_id, bool(enabled))
         return True
 
     def build_job_cookie_file(self, session_id: str, target_url: str, output_dir: Path) -> Path | None:
-        """Merge enabled shared + private cookie files matching target_url into an isolated temp copy.
-
-        Private session cookies override shared cookies on (domain, path, name) collisions.
-        """
         prefs = self._load_prefs(session_id)
         try:
             target_host = (urlparse(target_url).hostname or "").lower()
         except ValueError:
             target_host = ""
         target_site_key = normalize_site_key(target_url)
+        session_dir = self._session_dir(session_id)
 
-        # Collect candidate files: shared first, private second (so private wins on duplicates)
-        sources: list[tuple[str, Path]] = [
-            ("shared", p) for p in _iter_cookie_files(self._shared_dir) if prefs.get(f"shared:{p.name}", True)
+        # Shared first, private second so private cookies override shared on collisions
+        sources = [
+            path
+            for scope, directory in (("shared", self._shared_dir), ("private", session_dir))
+            for path in _iter_cookie_files(directory)
+            if prefs.get(f"{scope}:{path.name}", True)
         ]
-        session_dir = self._session_dir(session_id, create=False)
-        sources.extend(
-            ("private", p) for p in _iter_cookie_files(session_dir) if prefs.get(f"private:{p.name}", True)
-        )
-
         if not sources:
             return None
-
-        # Touch session dir mtime for stale session cleanup tracking (only if dir already exists)
         if session_dir.is_dir():
-            try:
+            with suppress(OSError):
                 os.utime(session_dir, None)
-            except OSError:
-                pass
 
+        site_stem = target_site_key.split(".")[0]
         matched_entries: dict[tuple[str, str, str], str] = {}
-        for _scope, path in sources:
-            try:
-                if path.stat().st_size > MAX_COOKIE_FILE_BYTES:
-                    continue
-                content = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+        for path in sources:
+            if not (parsed := _read_cookie_file(path)) or not parsed[1]:
                 continue
-            entries = parse_netscape_cookies(content)
-            if not entries:
-                continue
-
-            # Include full file if any cookie matches target domain (preserves companion auth domains like google.com for YouTube)
-            file_matches = any(
-                _domain_matches_host(e.domain, target_host, target_site_key) for e in entries
-            )
-            if not file_matches:
-                # Also match if filename stem exactly matches target site stem (e.g. youtube.txt -> youtube.com)
-                site_stem = target_site_key.split(".")[0]
-                if site_stem and len(site_stem) >= 3 and path.stem.lower() == site_stem:
-                    file_matches = True
-
-            if file_matches:
+            entries = parsed[1]
+            if (
+                any(_domain_matches_host(entry.domain, target_host, target_site_key) for entry in entries)
+                or (len(site_stem) >= 3 and path.stem.lower() == site_stem)
+            ):
                 for entry in entries:
-                    key = (entry.domain, entry.path, entry.name)
-                    matched_entries[key] = entry.raw_line
+                    matched_entries[(entry.domain, entry.path, entry.name)] = entry.raw_line
 
         if not matched_entries:
             return None
-
-        output_dir.mkdir(parents=True, exist_ok=True)
         out_path = output_dir / f".cookies-{uuid.uuid4().hex}.txt"
-        lines = ["# Netscape HTTP Cookie File", *matched_entries.values()]
-        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.chmod(out_path, 0o600)
+        atomic_write(out_path, _format_cookie_lines(matched_entries.values()), mode=0o600)
         return out_path
 
     def cleanup_stale_sessions(self, ttl_days: int) -> int:
-        cutoff = time.time() - ttl_days * 86400
-        removed = 0
         if not self._session_root.is_dir():
             return 0
+        cutoff = time.time() - ttl_days * 86400
+        removed = 0
         for entry in list(self._session_root.iterdir()):
             if not entry.is_dir() or not UUID_RE.fullmatch(entry.name):
                 continue
-            try:
-                latest_mtime = entry.stat().st_mtime
-                for child in entry.iterdir():
-                    latest_mtime = max(latest_mtime, child.stat().st_mtime)
-                if latest_mtime < cutoff:
-                    for child in entry.iterdir():
+            with suppress(OSError):
+                children = list(entry.iterdir())
+                if max(p.stat().st_mtime for p in (entry, *children)) < cutoff:
+                    for child in children:
                         child.unlink(missing_ok=True)
                     entry.rmdir()
                     removed += 1
-            except OSError:
-                continue
         return removed

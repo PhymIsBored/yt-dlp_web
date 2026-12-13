@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -11,17 +11,16 @@ VideoContainer = Literal["best", "mp4", "mkv", "webm"]
 AudioFormat = Literal["mp3", "m4a", "opus"]
 TranscodePreset = Literal["none", "balanced", "compact"]
 JobStatus = Literal[
-    "queued",
-    "starting",
-    "downloading",
-    "recording",
-    "processing",
-    "transcoding",
-    "ready",
-    "downloaded",
-    "cancelled",
-    "failed",
+    "queued", "starting", "downloading", "recording", "processing",
+    "transcoding", "ready", "downloaded", "cancelled", "failed",
 ]
+
+ACTIVE_JOB_STATUSES = frozenset({"queued", "starting", "downloading", "recording", "processing", "transcoding"})
+DONE_JOB_STATUSES = frozenset({"ready", "downloaded"})
+_PRESET_LABELS = {"balanced": "HEVC Balanced", "compact": "HEVC Compact"}
+_INTERNAL_JOB_FIELDS = frozenset({
+    "session_id", "parent_job_id", "transcode_requested_post", "pre_transcode_status", "active_transfers",
+})
 
 
 class ProbeRequest(BaseModel):
@@ -36,19 +35,15 @@ class CreateDownloadRequest(BaseModel):
     video_container: VideoContainer = "best"
     audio_format: AudioFormat = "opus"
     transcode_preset: TranscodePreset = "none"
-    # Optional clip / partial download
     clip_start: str | None = Field(default=None, max_length=32)
     clip_end: str | None = Field(default=None, max_length=32)
     exact_cut: bool = False
-    # Livestream options
     is_live: bool = False
     live_from_start: bool = False
     max_duration_seconds: int | None = Field(default=None, ge=10)
-    # Playlist options
     download_playlist: bool = False
     playlist_title: str | None = Field(default=None, max_length=300)
-    playlist_entries: list[dict] | None = Field(default=None, max_length=250)  # optional [{url, title, thumbnail, duration, index}]
-    # Optional pre-probed metadata to show immediately in queue
+    playlist_entries: list[dict] | None = Field(default=None, max_length=250)
     title: str | None = Field(default=None, max_length=500)
     thumbnail: str | None = Field(default=None, max_length=2048)
     duration: float | None = None
@@ -93,7 +88,6 @@ class DownloadJob:
     playlist_group_id: str | None = None
     playlist_title: str | None = None
     playlist_index: int | None = None
-
     status: JobStatus = "queued"
     status_detail: str | None = None
     title: str | None = None
@@ -109,7 +103,6 @@ class DownloadJob:
     speed: float | None = None
     eta: float | None = None
     elapsed_recording: float | None = None
-
     filename: str | None = None
     original_filename: str | None = None
     final_size: int | None = None
@@ -118,11 +111,9 @@ class DownloadJob:
     transcode_speed: str | None = None
     transcode_requested_post: bool = False
     pre_transcode_status: JobStatus = "ready"
-
     resumable: bool = False
     error: str | None = None
     error_details: str | None = None
-
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     completed_at: float | None = None
@@ -131,70 +122,21 @@ class DownloadJob:
     def format_label(self) -> str:
         if self.mode == "audio":
             return f"Audio · {self.audio_format.upper()}"
-        res = "Best" if self.resolution == "best" else f"{self.resolution}p"
         if self.transcoded_preset:
-            preset_name = "HEVC Balanced" if self.transcoded_preset == "balanced" else "HEVC Compact"
-            return f"Video · {preset_name}"
+            return f"Video · {_PRESET_LABELS.get(self.transcoded_preset, 'HEVC Compact')}"
+        res = "Best" if self.resolution == "best" else f"{self.resolution}p"
         container = "Auto" if self.video_container == "best" else self.video_container.upper()
-        label = f"Video · {res} · {container}"
-        if self.transcode_preset != "none" and self.status not in {"ready", "downloaded"}:
-            p = "HEVC Balanced" if self.transcode_preset == "balanced" else "HEVC Compact"
-            label += f" → {p}"
-        return label
+        suffix = (
+            f" → {_PRESET_LABELS.get(self.transcode_preset, 'HEVC Compact')}"
+            if self.transcode_preset != "none" and self.status not in DONE_JOB_STATUSES else ""
+        )
+        return f"Video · {res} · {container}{suffix}"
 
     def to_dict(self) -> dict:
-        has_original = bool(
-            self.original_filename
-            and self.filename
-            and self.original_filename != self.filename
-        )
-        return {
-            "id": self.id,
-            "url": self.url,
-            "site_key": self.site_key,
-            "mode": self.mode,
-            "resolution": self.resolution,
-            "video_container": self.video_container,
-            "audio_format": self.audio_format,
-            "transcode_preset": self.transcode_preset,
-            "transcoded_preset": self.transcoded_preset,
-            "clip_start": self.clip_start,
-            "clip_end": self.clip_end,
-            "exact_cut": self.exact_cut,
-            "is_live": self.is_live,
-            "live_from_start": self.live_from_start,
-            "max_duration_seconds": self.max_duration_seconds,
-            "playlist_group_id": self.playlist_group_id,
-            "playlist_title": self.playlist_title,
-            "playlist_index": self.playlist_index,
-            "status": self.status,
-            "status_detail": self.status_detail,
-            "title": self.title or self.url,
-            "thumbnail": self.thumbnail,
-            "duration": self.duration,
-            "source_duration": self.source_duration,
-            "from_live": self.from_live,
-            "progress": self.progress,
-            "downloaded_bytes": self.downloaded_bytes,
-            "total_bytes": self.total_bytes,
-            "full_video_bytes": self.full_video_bytes,
-            "speed": self.speed,
-            "eta": self.eta,
-            "elapsed_recording": self.elapsed_recording,
-            "filename": self.filename,
-            "original_filename": self.original_filename,
-            "has_original": has_original,
-            "final_size": self.final_size,
-            "original_size": self.original_size,
-            "transcode_speed": self.transcode_speed,
-            "format_label": self.format_label(),
-            "resumable": self.resumable,
-            "error": self.error,
-            "error_details": self.error_details,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "completed_at": self.completed_at,
-        }
+        data = {f.name: getattr(self, f.name) for f in fields(self) if f.name not in _INTERNAL_JOB_FIELDS}
+        has_original = bool(self.original_filename and self.filename and self.original_filename != self.filename)
+        data.update(title=self.title or self.url, has_original=has_original, format_label=self.format_label())
+        return data
 
 
 @dataclass
@@ -206,9 +148,4 @@ class PlaylistGroup:
     created_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "title": self.title,
-            "url": self.url,
-            "created_at": self.created_at,
-        }
+        return {"id": self.id, "title": self.title, "url": self.url, "created_at": self.created_at}
