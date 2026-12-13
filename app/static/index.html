@@ -6,16 +6,13 @@
     <title>yt-dlp Web</title>
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
     <script>
-        (function () {
-            try {
-                var saved = localStorage.getItem("ytdlp_theme");
-                var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-                var theme = (saved === "light" || saved === "dark") ? saved : (prefersDark ? "dark" : "light");
-                document.documentElement.setAttribute("data-theme", theme);
-            } catch (e) {
-                document.documentElement.setAttribute("data-theme", "dark");
-            }
-        })();
+        try {
+            const saved = localStorage.getItem("ytdlp_theme");
+            const prefersDark = matchMedia?.("(prefers-color-scheme: dark)").matches;
+            document.documentElement.dataset.theme = saved === "light" || saved === "dark" ? saved : (prefersDark ? "dark" : "light");
+        } catch {
+            document.documentElement.dataset.theme = "dark";
+        }
     </script>
     <link rel="stylesheet" href="/static/styles.css">
 </head>
@@ -25,9 +22,7 @@
             <div class="brand">
                 <span class="brand-icon" aria-hidden="true">
                     <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                        <polyline points="7 10 12 15 17 10"/>
-                        <line x1="12" y1="15" x2="12" y2="3"/>
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
                     </svg>
                 </span>
                 <span class="brand-name">yt-dlp Web</span>
@@ -64,87 +59,45 @@
     </header>
 
     <main class="container">
-        <!-- Hero URL Input & Options Card -->
         <section class="card hero-card">
             <form id="download-form" autocomplete="off">
                 <div class="url-row">
                     <div class="url-input-wrap">
-                        <input
-                            type="url"
-                            id="url-input"
-                            placeholder="Paste a video, audio, playlist, or livestream URL…"
-                            maxlength="4096"
-                            spellcheck="false"
-                            aria-label="Media URL"
-                        >
+                        <input type="url" id="url-input" placeholder="Paste a video, audio, playlist, or livestream URL…" maxlength="4096" spellcheck="false" aria-label="Media URL">
                         <button type="button" class="clear-url-btn hidden" id="clear-url-btn" aria-label="Clear URL">&times;</button>
                     </div>
-                    <button type="submit" class="btn btn-primary submit-btn" id="submit-btn" disabled>
-                        <span id="submit-btn-label">Download</span>
-                    </button>
+                    <button type="submit" class="btn btn-primary submit-btn" id="submit-btn" disabled>Download</button>
                 </div>
-
-                <!-- Always-available compact format & preset bar (enables instant download without waiting for probe) -->
                 <div class="options-bar">
                     <div class="segmented" role="radiogroup" aria-label="Download type">
                         <button type="button" class="seg-btn active" data-mode="video">Video</button>
                         <button type="button" class="seg-btn" data-mode="audio">Audio</button>
                     </div>
-
                     <div class="option-group" id="video-options">
                         <label class="inline-select">
                             <span>Quality</span>
-                            <select id="resolution-select">
-                                <option value="best">Best available</option>
-                                <option value="2160">2160p (4K)</option>
-                                <option value="1440">1440p (2K)</option>
-                                <option value="1080">1080p</option>
-                                <option value="720">720p</option>
-                                <option value="480">480p</option>
-                                <option value="360">360p</option>
-                            </select>
+                            <select id="resolution-select"></select>
                         </label>
                         <label class="inline-select">
                             <span>Container</span>
-                            <select id="container-select">
-                                <option value="best" selected>Auto (Best)</option>
-                                <option value="mp4">MP4</option>
-                                <option value="mkv">MKV</option>
-                                <option value="webm">WebM</option>
-                            </select>
+                            <select id="container-select"></select>
                         </label>
                         <label class="inline-select" title="Optional server-side HEVC + Opus compression before downloading">
                             <span>Transcode</span>
-                            <select id="transcode-select">
-                                <option value="none">Original</option>
-                                <option value="balanced">HEVC Balanced (≤1080p)</option>
-                                <option value="compact">HEVC Compact (≤720p)</option>
-                            </select>
+                            <select id="transcode-select"></select>
                         </label>
                     </div>
-
                     <div class="option-group hidden" id="audio-options">
                         <label class="inline-select">
                             <span>Format</span>
-                            <select id="audio-format-select">
-                                <option value="opus">Opus</option>
-                                <option value="mp3">MP3</option>
-                                <option value="m4a">M4A</option>
-                            </select>
+                            <select id="audio-format-select"></select>
                         </label>
                     </div>
-
                     <div class="option-toggles">
-                        <button type="button" class="chip-toggle" id="toggle-clip-btn" title="Download only a time range of the video">
-                            Clip / Trim
-                        </button>
-                        <button type="button" class="chip-toggle" id="toggle-live-btn" title="Livestream recording options">
-                            Live options
-                        </button>
+                        <button type="button" class="chip-toggle" id="toggle-clip-btn" title="Download only a time range of the video">Clip / Trim</button>
+                        <button type="button" class="chip-toggle" id="toggle-live-btn" title="Livestream recording options">Live options</button>
                     </div>
                 </div>
-
-                <!-- Partial Video / Clip Range Drawer -->
                 <div class="sub-drawer hidden" id="clip-drawer">
                     <div class="drawer-row">
                         <label class="field-compact">
@@ -162,8 +115,6 @@
                     </div>
                     <div class="clip-preview-timeline hidden" id="clip-preview-timeline"></div>
                 </div>
-
-                <!-- Livestream Options Drawer -->
                 <div class="sub-drawer hidden" id="live-drawer">
                     <div class="drawer-row">
                         <div class="segmented segmented-sm" role="radiogroup" aria-label="Livestream start point">
@@ -172,14 +123,7 @@
                         </div>
                         <label class="inline-select">
                             <span>Max duration</span>
-                            <select id="live-duration-select">
-                                <option value="">Until stopped</option>
-                                <option value="900">15 minutes</option>
-                                <option value="1800">30 minutes</option>
-                                <option value="3600">1 hour</option>
-                                <option value="7200">2 hours</option>
-                                <option value="custom">Custom…</option>
-                            </select>
+                            <select id="live-duration-select"></select>
                         </label>
                         <label class="field-compact hidden" id="live-custom-wrap">
                             <span>Duration</span>
@@ -188,17 +132,12 @@
                     </div>
                     <div class="drawer-warning hidden" id="live-duration-warning" role="status"></div>
                 </div>
-
-                <!-- Auto-Probe Loading / Error / Preview Area -->
                 <div class="probe-status hidden" id="probe-loading">
                     <span class="spinner"></span>
                     <span>Inspecting URL for formats and metadata… (you can start downloading immediately)</span>
                 </div>
-
                 <div class="probe-warning hidden" id="probe-error"></div>
-
                 <div class="probe-preview hidden" id="probe-preview">
-                    <!-- Playlist vs Single switch (for watch?v=...&list=... URLs) -->
                     <div class="playlist-scope-bar hidden" id="playlist-scope-bar">
                         <span class="scope-label">Playlist link detected:</span>
                         <div class="segmented segmented-sm">
@@ -206,14 +145,11 @@
                             <button type="button" class="seg-btn" data-scope="playlist" id="scope-playlist-btn">Full playlist</button>
                         </div>
                     </div>
-
                     <div class="preview-body">
                         <div class="preview-thumb-wrap">
                             <img id="preview-thumb" alt="" referrerpolicy="no-referrer" class="hidden">
                             <div class="thumb-placeholder" id="preview-thumb-placeholder">
-                                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8">
-                                    <polygon points="5 3 19 12 5 21 5 3"/>
-                                </svg>
+                                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                             </div>
                             <span class="thumb-badge hidden" id="preview-duration-badge"></span>
                             <span class="thumb-badge live-badge hidden" id="preview-live-badge">LIVE</span>
@@ -223,8 +159,6 @@
                             <div class="preview-meta" id="preview-meta"></div>
                         </div>
                     </div>
-
-                    <!-- Playlist Entries Picker -->
                     <div class="playlist-entries-wrap hidden" id="playlist-entries-wrap">
                         <div class="playlist-entries-header">
                             <span id="playlist-selected-summary">0 videos selected</span>
@@ -236,12 +170,10 @@
                         <div class="playlist-entries-list" id="playlist-entries-list"></div>
                     </div>
                 </div>
-
                 <div class="form-error hidden" id="form-error" role="alert"></div>
             </form>
         </section>
 
-        <!-- Download Queue Section -->
         <section class="queue-section">
             <div class="queue-header">
                 <div class="queue-title-wrap">
@@ -249,20 +181,13 @@
                     <span class="count-pill" id="queue-count">0</span>
                     <span class="sse-status hidden" id="sse-status">Reconnecting…</span>
                 </div>
-                <div class="queue-header-actions">
-                    <button type="button" class="btn btn-ghost btn-sm hidden" id="clear-finished-btn">Clear finished</button>
-                </div>
+                <button type="button" class="btn btn-ghost btn-sm hidden" id="clear-finished-btn">Clear finished</button>
             </div>
-
-            <div class="empty-queue" id="empty-queue">
-                <p>No active downloads yet. Paste a link above to begin.</p>
-            </div>
-
+            <div class="empty-queue" id="empty-queue"><p>No active downloads yet. Paste a link above to begin.</p></div>
             <div class="queue-list" id="queue-list"></div>
         </section>
     </main>
 
-    <!-- Settings Modal -->
     <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <div class="modal">
             <div class="modal-header">
@@ -280,9 +205,7 @@
                         <button type="button" class="seg-btn" data-theme-choice="dark">Dark</button>
                     </div>
                 </div>
-
                 <hr class="divider">
-
                 <div class="setting-row">
                     <div>
                         <div class="setting-label">yt-dlp Release Channel</div>
@@ -293,8 +216,7 @@
                         <button type="button" class="seg-btn" data-channel="nightly">Nightly</button>
                     </div>
                 </div>
-
-                <div class="info-box" id="ytdlp-status-box">
+                <div class="info-box">
                     <div class="info-grid">
                         <span class="info-key">Installed version</span>
                         <span class="info-val" id="set-version">—</span>
@@ -310,13 +232,11 @@
                         <button type="button" class="btn btn-secondary btn-sm" id="update-ytdlp-now-btn">Check / Update now</button>
                     </div>
                 </div>
-
                 <div class="limits-summary" id="server-limits-summary"></div>
             </div>
         </div>
     </div>
 
-    <!-- Cookies Modal -->
     <div class="modal-backdrop hidden" id="cookies-modal" role="dialog" aria-modal="true" aria-labelledby="cookies-title">
         <div class="modal modal-lg">
             <div class="modal-header">
@@ -324,17 +244,12 @@
                 <button type="button" class="icon-btn modal-close" data-close="cookies-modal" aria-label="Close">&times;</button>
             </div>
             <div class="modal-body">
-                <p class="modal-intro">
-                    Cookies help download age-restricted, private, or bot-protected media. Active cookie files are automatically matched to the target site and copied to an isolated temp file per job.
-                </p>
-
-                <!-- Private Per-Browser Uploads -->
+                <p class="modal-intro">Cookies help download age-restricted, private, or bot-protected media. Active cookie files are automatically matched to the target site and copied to an isolated temp file per job.</p>
                 <div class="cookie-section">
                     <div class="cookie-section-header">
                         <h4>My Uploaded Cookies</h4>
                         <span class="badge badge-accent">Private to this browser</span>
                     </div>
-
                     <div class="dropzone" id="cookie-dropzone">
                         <input type="file" id="cookie-file-input" accept=".txt,text/plain" multiple hidden>
                         <p><strong>Drop Netscape <code>.txt</code> cookie files here</strong>, <button type="button" class="link-btn" id="cookie-browse-btn">browse</button>, or <button type="button" class="link-btn" id="cookie-paste-toggle-btn">paste text</button></p>
@@ -351,8 +266,6 @@
                     <div class="form-error hidden" id="cookie-error"></div>
                     <div class="cookie-list" id="private-cookie-list"></div>
                 </div>
-
-                <!-- Shared Read-Only Host Cookies -->
                 <div class="cookie-section">
                     <div class="cookie-section-header">
                         <h4>Shared Server Cookies</h4>
@@ -360,89 +273,18 @@
                     </div>
                     <div class="cookie-list" id="shared-cookie-list"></div>
                 </div>
-
-                <!-- Instructions -->
                 <details class="cookie-guide">
                     <summary>How to export cookies from your browser</summary>
                     <div class="guide-content">
-                        <p class="guide-note">
-                            Browsers isolate websites via Same-Origin Policy and hide <code>HttpOnly</code> login cookies, so this app cannot read your cookies automatically. Export a Netscape <code>.txt</code> file using one of the methods below:
-                        </p>
-
+                        <p class="guide-note">Browsers isolate websites via Same-Origin Policy and hide <code>HttpOnly</code> login cookies, so this app cannot read your cookies automatically. Export a Netscape <code>.txt</code> file using one of the methods below:</p>
                         <div class="guide-tabs" role="tablist" aria-label="Cookie export methods">
                             <button type="button" class="guide-tab active" data-guide-tab="extension" role="tab" aria-selected="true">Browser Extension</button>
                             <button type="button" class="guide-tab" data-guide-tab="cli" role="tab" aria-selected="false">yt-dlp CLI</button>
                             <button type="button" class="guide-tab" data-guide-tab="folder" role="tab" aria-selected="false">Shared Folder</button>
                         </div>
-
-                        <!-- Method 1: Browser Extension -->
                         <div class="guide-panel" data-guide-panel="extension">
-                            <div class="guide-addons">
-                                <!-- Chromium -->
-                                <div class="guide-addon-card">
-                                    <div class="browser-logo" aria-hidden="true">
-                                        <img src="/static/icons/chrome.svg" width="26" height="26" alt="">
-                                    </div>
-                                    <div class="addon-card-body">
-                                        <div class="addon-browser-name">Chrome / Brave / Edge / Vivaldi / Opera</div>
-                                        <div class="addon-choice">
-                                            <span class="choice-tag choice-primary">Primary</span>
-                                            <a class="guide-link" href="https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc" target="_blank" rel="noopener noreferrer">Get cookies.txt LOCALLY</a>
-                                            <span class="addon-meta">by kairi003 &middot; MIT &middot; saves <code>.txt</code> directly</span>
-                                        </div>
-                                        <div class="addon-choice">
-                                            <span class="choice-tag choice-backup">Backup</span>
-                                            <a class="guide-link" href="https://chromewebstore.google.com/detail/cookie-editor/hlkenndednhfkekhgcdicdfddnkalmdm" target="_blank" rel="noopener noreferrer">Cookie-Editor</a>
-                                            <span class="addon-meta">by Moustachauve &middot; GPLv3 &middot; Export &rarr; Netscape (copies to clipboard; use <em>paste text</em> above)</span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <!-- Firefox -->
-                                <div class="guide-addon-card">
-                                    <div class="browser-logo" aria-hidden="true">
-                                        <img src="/static/icons/firefox.svg" width="26" height="26" alt="">
-                                    </div>
-                                    <div class="addon-card-body">
-                                        <div class="addon-browser-name">Firefox / LibreWolf / Zen</div>
-                                        <div class="addon-choice">
-                                            <span class="choice-tag choice-primary">Primary</span>
-                                            <a class="guide-link" href="https://addons.mozilla.org/firefox/addon/cookies-txt/" target="_blank" rel="noopener noreferrer">cookies.txt</a>
-                                            <span class="addon-meta">by Lennon Hill &middot; GPLv3 &middot; supports Containers (Download or Copy)</span>
-                                        </div>
-                                        <div class="addon-choice">
-                                            <span class="choice-tag choice-backup">Backup</span>
-                                            <a class="guide-link" href="https://addons.mozilla.org/firefox/addon/get-cookies-txt-locally/" target="_blank" rel="noopener noreferrer">Get cookies.txt LOCALLY</a>
-                                            <span class="addon-meta">by kairi003 &middot; MIT &middot; saves <code>.txt</code> directly</span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <!-- Safari -->
-                                <div class="guide-addon-card">
-                                    <div class="browser-logo" aria-hidden="true">
-                                        <img src="/static/icons/safari.svg" width="26" height="26" alt="">
-                                    </div>
-                                    <div class="addon-card-body">
-                                        <div class="addon-browser-name">Safari (macOS / iOS)</div>
-                                        <div class="addon-choice">
-                                            <span class="choice-tag choice-primary">Primary</span>
-                                            <a class="guide-link" href="https://apps.apple.com/app/id6446215341" target="_blank" rel="noopener noreferrer">Cookie-Editor</a>
-                                            <span class="addon-meta">by Moustachauve &middot; GPLv3 &middot; free on App Store &middot; Export &rarr; Netscape (copies to clipboard; use <em>paste text</em> above)</span>
-                                        </div>
-                                        <div class="addon-choice">
-                                            <span class="choice-tag choice-backup">Backup</span>
-                                            <button type="button" class="link-btn" data-jump-guide-tab="cli">yt-dlp CLI</button>
-                                            <span class="addon-meta">direct extraction via <code>--cookies-from-browser safari</code> (macOS Full Disk Access required)</span>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div class="guide-callout guide-callout-warn">
-                                <strong>Security note:</strong> Avoid the older legacy Chrome extension named just <em>"Get cookies.txt"</em> (previously flagged as malware). Always verify you install <strong>Get cookies.txt LOCALLY</strong>.
-                            </div>
-
+                            <div class="guide-addons" id="guide-addons"></div>
+                            <div class="guide-callout guide-callout-warn"><strong>Security note:</strong> Avoid the older legacy Chrome extension named just <em>"Get cookies.txt"</em> (previously flagged as malware). Always verify you install <strong>Get cookies.txt LOCALLY</strong>.</div>
                             <ol class="guide-steps">
                                 <li>Log into the target site in your browser (e.g. <code>youtube.com</code>, <code>reddit.com</code>).</li>
                                 <li><strong>For YouTube (prevents session rotation):</strong> First enable the extension for Private windows (<em>Allow in Incognito</em> in Chrome / <em>Run in Private Windows</em> in Firefox), open a fresh Private window, sign in, and visit <code>youtube.com/robots.txt</code>.</li>
@@ -451,41 +293,28 @@
                                 <li>Upload the <code>.txt</code> file above &mdash; or if your extension copied to your clipboard (<em>Cookie-Editor</em> or <em>cookies.txt &rarr; Copy</em>), click <strong>paste text</strong> above.</li>
                             </ol>
                         </div>
-
-                        <!-- Method 2: yt-dlp CLI -->
                         <div class="guide-panel hidden" data-guide-panel="cli">
-                            <p class="guide-subtext">
-                                If you have <code>yt-dlp</code> installed on your computer (no browser extension needed — especially handy for <strong>Safari</strong> or <strong>Firefox</strong>):
-                            </p>
+                            <p class="guide-subtext">If you have <code>yt-dlp</code> installed on your computer (no browser extension needed — especially handy for <strong>Safari</strong> or <strong>Firefox</strong>):</p>
                             <div class="guide-code-wrap">
                                 <pre class="guide-code"><code id="cli-cookie-cmd">yt-dlp --cookies-from-browser firefox --cookies cookies.txt</code></pre>
                                 <button type="button" class="btn btn-secondary btn-sm" id="copy-cli-cookie-btn">Copy</button>
                             </div>
-                            <div class="guide-callout guide-callout-warn">
-                                <strong>Privacy note:</strong> This dumps <em>all</em> cookies from that browser profile (not just one site) and may exceed the 2 MB upload limit on heavily used profiles. Use a clean profile or filter to one site first (e.g. <code>grep -E '^(# Netscape|(#HttpOnly_)?([^[:space:]]*\.)?(youtube|google)\.com[[:space:]])' cookies.txt &gt; youtube.txt</code>).
-                            </div>
+                            <div class="guide-callout guide-callout-warn"><strong>Privacy note:</strong> This dumps <em>all</em> cookies from that browser profile (not just one site) and may exceed the 2 MB upload limit on heavily used profiles. Use a clean profile or filter to one site first (e.g. <code>grep -E '^(# Netscape|(#HttpOnly_)?([^[:space:]]*\.)?(youtube|google)\.com[[:space:]])' cookies.txt &gt; youtube.txt</code>).</div>
                             <ul class="guide-bullets">
                                 <li>Replace <code>firefox</code> with <code>chrome</code>, <code>brave</code>, <code>edge</code>, <code>chromium</code>, <code>safari</code>, <code>vivaldi</code>, or <code>opera</code>.</li>
                                 <li>Ignore the <em>"You must provide at least one URL"</em> message — <code>yt-dlp</code> still writes <code>cookies.txt</code> cleanly with zero network traffic.</li>
                                 <li><strong>Heads up:</strong> On Windows, close Firefox first if you hit a database lock, and note recent Chromium browsers (Chrome/Edge v127+) use App-Bound Encryption which can block CLI cookie reading &mdash; use <strong>Firefox</strong> or a browser extension instead. On macOS, <strong>Safari</strong> requires granting your terminal <em>Full Disk Access</em>. On Linux Flatpak/Snap browsers, pass <code>firefox:/path/to/profile</code> if needed.</li>
                             </ul>
                         </div>
-
-                        <!-- Method 3: Shared Server Folder -->
                         <div class="guide-panel hidden" data-guide-panel="folder">
-                            <p class="guide-subtext">
-                                Want to share cookies across all devices on your LAN without uploading them per browser?
-                            </p>
+                            <p class="guide-subtext">Want to share cookies across all devices on your LAN without uploading them per browser?</p>
                             <ol class="guide-steps">
                                 <li>Export a Netscape <code>.txt</code> file using either the <strong>Browser Extension</strong> or <strong>yt-dlp CLI</strong> method.</li>
                                 <li>Drop the file(s) (for example <code>youtube.txt</code>, <code>instagram.txt</code>) into the server's bind-mounted <code>./cookies</code> folder (mounted read-only at <code>/cookies</code>).</li>
                                 <li>Reopen this modal — files in <code>/cookies</code> appear automatically under <strong>Shared Server Cookies</strong>, where each browser can toggle them on or off.</li>
                             </ol>
                         </div>
-
-                        <div class="guide-callout">
-                            <strong>Tips:</strong> Export <strong>per-site</strong> files rather than your entire browser cookie jar so unrelated logins aren't shared. Cookies must be tab-separated Netscape format (not JSON), and you can delete or replace uploaded files anytime.
-                        </div>
+                        <div class="guide-callout"><strong>Tips:</strong> Export <strong>per-site</strong> files rather than your entire browser cookie jar so unrelated logins aren't shared. Cookies must be tab-separated Netscape format (not JSON), and you can delete or replace uploaded files anytime.</div>
                     </div>
                 </details>
             </div>
@@ -493,7 +322,6 @@
     </div>
 
     <div class="toast-container" id="toast-container" aria-live="polite"></div>
-
     <script type="module" src="/static/app.js"></script>
 </body>
 </html>
