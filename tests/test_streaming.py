@@ -5,23 +5,22 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from starlette.requests import Request
 
-from app.streaming import build_content_disposition, parse_byte_range, stream_zip_stored
+from app.streaming import build_content_disposition, parse_byte_range, stream_file_response, stream_zip_stored
 
 
 def test_parse_byte_range():
-    assert parse_byte_range("bytes=0-99", 1000) == (0, 99)
-    assert parse_byte_range("bytes=500-", 1000) == (500, 999)
-    assert parse_byte_range("bytes=-100", 1000) == (900, 999)
-    assert parse_byte_range("bytes=1000-1200", 1000) is None
-    assert parse_byte_range("bytes=200-100", 1000) is None
-    assert parse_byte_range("items=0-5", 1000) is None
+    for header, expected in (
+        ("bytes=0-99", (0, 99)), ("bytes=500-", (500, 999)), ("bytes=-100", (900, 999)),
+        ("bytes=1000-1200", None), ("bytes=200-100", None), ("items=0-5", None),
+    ):
+        assert parse_byte_range(header, 1000) == expected
 
 
 def test_content_disposition_unicode():
     hdr = build_content_disposition("Ärger mit Ümläuten 🎵.mp4")
-    assert 'filename*=' in hdr
-    assert "UTF-8''" in hdr
+    assert "filename*=" in hdr and "UTF-8''" in hdr
 
     sanitized = build_content_disposition('bad\r\n"\\name\x00.mp4')
     assert "\r" not in sanitized and "\n" not in sanitized and "\x00" not in sanitized
@@ -30,43 +29,27 @@ def test_content_disposition_unicode():
 
 @pytest.mark.asyncio
 async def test_stream_zip_stored_valid_archive(tmp_path: Path):
-    f1 = tmp_path / "track1.mp4"
-    f2 = tmp_path / "track2.opus"
-    f3 = tmp_path / "dup.mp4"
-    payload1 = b"A" * 200_000 + b"END1"
-    payload2 = bytes(range(256)) * 500
-    payload3 = b"duplicate-name-content"
-    f1.write_bytes(payload1)
-    f2.write_bytes(payload2)
-    f3.write_bytes(payload3)
+    specs = [
+        ("track1.mp4", "Ümlaut Video.mp4", "Ümlaut Video.mp4", b"A" * 200_000 + b"END1"),
+        ("track2.opus", "Audio Track 🎵.opus", "Audio Track 🎵.opus", bytes(range(256)) * 500),
+        ("dup.mp4", "Ümlaut Video.mp4", "Ümlaut Video (1).mp4", b"duplicate-name-content"),
+    ]
+    for disk_name, _, _, data in specs:
+        (tmp_path / disk_name).write_bytes(data)
 
-    chunks = []
-    async for chunk in stream_zip_stored(
-        [
-            (f1, "Ümlaut Video.mp4"),
-            (f2, "Audio Track 🎵.opus"),
-            (f3, "Ümlaut Video.mp4"),  # duplicate name should auto-deduplicate
-        ]
-    ):
-        chunks.append(chunk)
-
-    raw_zip = b"".join(chunks)
+    items = [(tmp_path / disk_name, zip_name) for disk_name, zip_name, _, _ in specs]
+    raw_zip = b"".join([chunk async for chunk in stream_zip_stored(items)])
     with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
         assert zf.testzip() is None
-        names = zf.namelist()
-        assert names == ["Ümlaut Video.mp4", "Audio Track 🎵.opus", "Ümlaut Video (1).mp4"]
-        assert zf.read("Ümlaut Video.mp4") == payload1
-        assert zf.read("Audio Track 🎵.opus") == payload2
-        assert zf.read("Ümlaut Video (1).mp4") == payload3
+        assert zf.namelist() == [expected for _, _, expected, _ in specs]
+        for _, _, expected, data in specs:
+            assert zf.read(expected) == data
 
 
 @pytest.mark.asyncio
 async def test_stream_file_response_no_counter_leak_if_uniterated(tmp_path: Path):
-    from starlette.requests import Request
-    from app.streaming import stream_file_response
-
-    f = tmp_path / "sample.bin"
-    f.write_bytes(b"hello world")
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"hello world")
     active = 0
 
     def _start() -> None:
@@ -78,9 +61,7 @@ async def test_stream_file_response_no_counter_leak_if_uniterated(tmp_path: Path
         active -= 1
 
     req = Request({"type": "http", "method": "GET", "headers": []})
-    resp = await stream_file_response(req, f, "sample.bin", _start, _finish)
-    # Before iterating the response body, active_transfers must remain 0 (no leak if client drops early)
+    resp = await stream_file_response(req, sample, "sample.bin", _start, _finish)
     assert active == 0
-    chunks = [chunk async for chunk in resp.body_iterator]
-    assert b"".join(chunks) == b"hello world"
+    assert b"".join([chunk async for chunk in resp.body_iterator]) == b"hello world"
     assert active == 0
