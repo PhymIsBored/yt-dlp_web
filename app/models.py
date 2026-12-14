@@ -109,7 +109,7 @@ class DownloadJob:
     final_size: int | None = None
     original_size: int | None = None
     transcoded_preset: str | None = None
-    transcode_speed: float | None = None
+    transcode_speed: str | None = None
     transcode_requested_post: bool = False
     pre_transcode_status: JobStatus = "ready"
     resumable: bool = False

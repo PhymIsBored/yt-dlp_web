@@ -6,7 +6,7 @@ services:
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
-    cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
+    cap_add: [CHOWN, DAC_OVERRIDE, KILL, SETUID, SETGID]
     ports: ["5000:5000"]
     volumes: ["./cookies:/cookies:ro", "./data:/data", "./downloads:/downloads"]
     environment:

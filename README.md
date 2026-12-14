@@ -27,6 +27,8 @@ docker compose up -d --build
 
 Then open `http://localhost:5000` (or your LAN host IP).
 
+**Browser support:** Requires a modern browser supporting native CSS Nesting (Chrome/Edge 112+, Firefox 117+, Safari 16.5+).
+
 ### Volumes
 
 | Host Path | Container Path | Purpose |
