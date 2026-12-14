@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field, fields
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -14,50 +14,23 @@ JobStatus = Literal[
     "queued", "starting", "downloading", "recording", "processing",
     "transcoding", "ready", "downloaded", "cancelled", "failed",
 ]
-
-ACTIVE_JOB_STATUSES = frozenset({"queued", "starting", "downloading", "recording", "processing", "transcoding"})
+ACTIVE_JOB_STATUSES = frozenset("queued starting downloading recording processing transcoding".split())
 DONE_JOB_STATUSES = frozenset({"ready", "downloaded"})
 _PRESET_LABELS = {"balanced": "HEVC Balanced", "compact": "HEVC Compact"}
 _INTERNAL_JOB_FIELDS = frozenset({
     "session_id", "parent_job_id", "transcode_requested_post", "pre_transcode_status", "active_transfers",
 })
+_UrlStr = Annotated[str, Field(min_length=1, max_length=4096)]
+_Opt32 = Annotated[str, Field(max_length=32)] | None
 
 
 class ProbeRequest(BaseModel):
-    url: str = Field(..., min_length=1, max_length=4096)
+    url: _UrlStr
     force_single: bool = False
-
-
-class CreateDownloadRequest(BaseModel):
-    url: str = Field(..., min_length=1, max_length=4096)
-    mode: MediaMode = "video"
-    resolution: str = Field(default="best", max_length=16)  # "best" or numeric height like "1080", "720"
-    video_container: VideoContainer = "best"
-    audio_format: AudioFormat = "opus"
-    transcode_preset: TranscodePreset = "none"
-    clip_start: str | None = Field(default=None, max_length=32)
-    clip_end: str | None = Field(default=None, max_length=32)
-    exact_cut: bool = False
-    is_live: bool = False
-    live_from_start: bool = False
-    max_duration_seconds: int | None = Field(default=None, ge=10)
-    download_playlist: bool = False
-    playlist_title: str | None = Field(default=None, max_length=300)
-    playlist_entries: list[dict] | None = Field(default=None, max_length=250)
-    title: str | None = Field(default=None, max_length=500)
-    thumbnail: str | None = Field(default=None, max_length=2048)
-    duration: float | None = None
 
 
 class TranscodeRequest(BaseModel):
     preset: Literal["balanced", "compact"]
-
-
-class ClipJobRequest(BaseModel):
-    clip_start: str | None = Field(default=None, max_length=32)
-    clip_end: str | None = Field(default=None, max_length=32)
-    exact_cut: bool = False
-    source_variant: Literal["current", "original"] = "current"
 
 
 class UpdateSettingsRequest(BaseModel):
@@ -66,6 +39,34 @@ class UpdateSettingsRequest(BaseModel):
 
 class CookieToggleRequest(BaseModel):
     enabled: bool
+
+
+class ClipJobRequest(BaseModel):
+    clip_start: _Opt32 = None
+    clip_end: _Opt32 = None
+    exact_cut: bool = False
+    source_variant: Literal["current", "original"] = "current"
+
+
+class CreateDownloadRequest(BaseModel):
+    url: _UrlStr
+    mode: MediaMode = "video"
+    resolution: Annotated[str, Field(max_length=16)] = "best"
+    video_container: VideoContainer = "best"
+    audio_format: AudioFormat = "opus"
+    transcode_preset: TranscodePreset = "none"
+    clip_start: _Opt32 = None
+    clip_end: _Opt32 = None
+    exact_cut: bool = False
+    is_live: bool = False
+    live_from_start: bool = False
+    max_duration_seconds: Annotated[int, Field(ge=10)] | None = None
+    download_playlist: bool = False
+    playlist_title: Annotated[str, Field(max_length=300)] | None = None
+    playlist_entries: Annotated[list[dict], Field(max_length=250)] | None = None
+    title: Annotated[str, Field(max_length=500)] | None = None
+    thumbnail: Annotated[str, Field(max_length=2048)] | None = None
+    duration: float | None = None
 
 
 @dataclass
@@ -108,7 +109,7 @@ class DownloadJob:
     final_size: int | None = None
     original_size: int | None = None
     transcoded_preset: str | None = None
-    transcode_speed: str | None = None
+    transcode_speed: float | None = None
     transcode_requested_post: bool = False
     pre_transcode_status: JobStatus = "ready"
     resumable: bool = False
@@ -125,18 +126,15 @@ class DownloadJob:
         if self.transcoded_preset:
             return f"Video · {_PRESET_LABELS.get(self.transcoded_preset, 'HEVC Compact')}"
         res = "Best" if self.resolution == "best" else f"{self.resolution}p"
-        container = "Auto" if self.video_container == "best" else self.video_container.upper()
-        suffix = (
-            f" → {_PRESET_LABELS.get(self.transcode_preset, 'HEVC Compact')}"
-            if self.transcode_preset != "none" and self.status not in DONE_JOB_STATUSES else ""
-        )
-        return f"Video · {res} · {container}{suffix}"
+        fmt = "Auto" if self.video_container == "best" else self.video_container.upper()
+        pending = self.transcode_preset != "none" and self.status not in DONE_JOB_STATUSES
+        suffix = f" → {_PRESET_LABELS.get(self.transcode_preset, 'HEVC Compact')}" if pending else ""
+        return f"Video · {res} · {fmt}{suffix}"
 
     def to_dict(self) -> dict:
         data = {f.name: getattr(self, f.name) for f in fields(self) if f.name not in _INTERNAL_JOB_FIELDS}
-        has_original = bool(self.original_filename and self.filename and self.original_filename != self.filename)
-        data.update(title=self.title or self.url, has_original=has_original, format_label=self.format_label())
-        return data
+        has_orig = bool(self.original_filename and self.filename and self.original_filename != self.filename)
+        return {**data, "title": self.title or self.url, "has_original": has_orig, "format_label": self.format_label()}
 
 
 @dataclass
