@@ -17,6 +17,7 @@ A lightweight, self-hosted Docker web frontend for `yt-dlp` built with FastAPI, 
 - **Smart Retention & Cleanup**: Completed files (including the original when transcoded) remain available across page refreshes for re-downloading, re-transcoding, or clipping until you manually dismiss them or the stale TTL (`READY_TTL_SECONDS`, default 30 min) expires.
 - **Automated `yt-dlp` Updates (`stable` / `nightly`)**: Switch channels live in Settings or update on a configurable 5-field cron schedule (`YTDLP_UPDATE_CRON`, default daily at `04:00`) using atomic binary replacement without interrupting running downloads.
 - **Hybrid Cookies**: Bind-mount shared read-only `*.txt` Netscape cookie files into `/cookies`, and/or upload private per-browser cookie files via the UI with built-in export instructions.
+- **Defense-in-Depth Security**: Built-in loopback SSRF-validating egress proxy (blocks redirects, manifests, and DNS rebinding to private/loopback/NAT64 IPs when `ALLOW_PRIVATE_URLS=false`), HMAC-signed thumbnail proxying with magic-byte verification, strict CSP/frame/MIME headers, per-domain cookie scoping with `0o600` atomic storage, and read-only container hardening.
 
 ## Quick Start (Docker Compose)
 
@@ -28,6 +29,8 @@ docker compose up -d --build
 Then open `http://localhost:5000` (or your LAN host IP).
 
 **Browser support:** Requires a modern browser supporting native CSS Nesting (Chrome/Edge 112+, Firefox 117+, Safari 16.5+).
+
+> **Reverse Proxy & Exposure Guidance**: When deploying behind Caddy, Nginx, or Traefik with HTTPS, bind the container port to `127.0.0.1:5000:5000`, set `FORWARDED_ALLOW_IPS` to your reverse proxy IP/subnet (so `X-Forwarded-Proto: https` enables `Secure` session cookies and HTTPS origin checks), set `ALLOWED_HOSTS` to your public hostname(s) to mitigate DNS rebinding, and consider setting `ALLOW_SETTINGS_UPDATE=false` if untrusted users can reach the app.
 
 ### Volumes
 
@@ -41,9 +44,9 @@ Then open `http://localhost:5000` (or your LAN host IP).
 
 | Variable | Default | Description |
 |---|---|---|
-| `PORT` | `5000` | HTTP listen port |
+| `PORT` | `5000` | HTTP listen port (`1`–`65535`) |
 | `TZ` | `UTC` | Timezone for cron update schedule & logs |
-| `PUID` / `PGID` | `1000` | Unprivileged UID/GID used inside container |
+| `PUID` / `PGID` | `1000` | Unprivileged non-zero UID/GID used inside container (`0` is rejected) |
 | `DATA_DIR` | `/data` | Persistent config, `yt-dlp` binary, and private session cookies path |
 | `DOWNLOADS_DIR` | `/downloads` | Temporary download & transcode directory (separate from `DATA_DIR`) |
 | `COOKIES_DIR` | `/cookies` | Shared read-only cookies bind mount |
@@ -54,14 +57,19 @@ Then open `http://localhost:5000` (or your LAN host IP).
 | `MAX_CONCURRENT_TRANSCODES` | `1` | Max simultaneous CPU HEVC transcodes |
 | `TRANSCODE_THREADS` | `0` | Optional ffmpeg CPU thread cap (`0` = auto) |
 | `TRANSCODE_RECOMMEND_MB` | `250` | Highlight **Shrink (HEVC)** on Ready videos larger than this (MB) |
+| `TRANSCODE_TIMEOUT_SECONDS` | `7200` | Maximum duration for a single ffmpeg transcode (2 h) |
+| `MAX_DOWNLOAD_FILESIZE_MB` | `16384` | Max file size per non-live download in MB (`0` = unlimited) |
+| `MIN_FREE_DISK_MB` | `256` | Minimum free disk space required in `DOWNLOADS_DIR` before starting a download (`0` = disabled) |
 | `MAX_LIVE_DURATION_SECONDS` | `14400` | Failsafe max recording cap for livestreams (4 h) |
 | `READY_TTL_SECONDS` | `1800` | Max age for ready & downloaded files before auto-cleanup (30 min) |
 | `CANCELLED_TTL_SECONDS` | `3600` | Max age for abandoned cancelled/failed partial files (1 h) |
-| `ACTIVE_TTL_SECONDS` | `21600` | Failsafe max age for stuck active jobs (6 h) |
-| `CLEANUP_INTERVAL_SECONDS` | `300` | Stale cleanup interval (5 min) |
+| `ACTIVE_TTL_SECONDS` | `21600` | Safety cap for stuck active jobs (6 h) |
+| `CLEANUP_INTERVAL_SECONDS` | `300` | Cleanup worker sweep interval (5 min) |
 | `SESSION_COOKIE_TTL_DAYS` | `30` | Expiration for unused private session cookie folders |
 | `ALLOW_PRIVATE_URLS` | `false` | Set `true` to allow probing/downloading URLs that resolve to private/LAN/loopback IPs |
 | `ALLOW_SETTINGS_UPDATE` | `true` | Set `false` to prevent browsers from changing the `yt-dlp` release channel or triggering manual updates |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Comma-separated proxy IPs/CIDRs trusted for `X-Forwarded-*` headers |
+| `ALLOWED_HOSTS` | *(empty)* | Optional comma-separated `Host` allowlist (e.g. `dl.example.com,localhost`) |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 
 ## Development & Tests
@@ -69,6 +77,6 @@ Then open `http://localhost:5000` (or your LAN host IP).
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements-dev.txt
+pip install -r requirements.txt pytest pytest-asyncio httpx
 pytest -v
 ```

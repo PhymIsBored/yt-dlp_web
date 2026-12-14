@@ -1,7 +1,10 @@
+import concurrent.futures
+import stat
 import uuid
 
 import pytest
 
+import app.cookies as cookies_mod
 from app.cookies import CookieManager, parse_netscape_cookies, sanitize_cookie_filename
 
 
@@ -91,15 +94,109 @@ def test_parse_netscape_edge_cases_match_ytdlp():
 
 def test_reddit_and_x_alias_cookie_matching(tmp_path, cookie_env, cookie_txt):
     mgr, _, _, sid, _ = cookie_env
-    raw = cookie_txt((".reddit.com", "reddit_session", "secret_tok", 0), (".x.com", "auth_token", "x_tok"))
-    mgr.save_private_cookie(sid, "cookies.txt", raw.encode("utf-8"))
+    mixed_cookies = cookie_txt((".reddit.com", "reddit_session", "secret_tok", 0), (".x.com", "auth_token", "x_tok"))
+    mgr.save_private_cookie(sid, "cookies.txt", mixed_cookies.encode("utf-8"))
+
     for url in (
-        "https://www.reddit.com/r/videos/comments/abc/title/", "https://old.reddit.com/r/videos/comments/abc/title/",
-        "https://v.redd.it/zv89llsvexdz", "https://redd.it/abc", "https://www.redditmedia.com/r/test/comments/abc/",
-        "https://twitter.com/user/status/123", "https://x.com/user/status/123",
+        "https://www.reddit.com/r/videos/comments/abc/title/",
+        "https://old.reddit.com/r/videos/comments/abc/title/",
+        "https://v.redd.it/zv89llsvexdz",
+        "https://redd.it/abc",
+        "https://www.redditmedia.com/r/test/comments/abc/",
     ):
         out = mgr.build_job_cookie_file(sid, url, tmp_path / "out")
-        assert out is not None and "reddit_session" in out.read_text(encoding="utf-8"), url
+        assert out is not None, f"Expected cookies to match {url}"
+        text = out.read_text(encoding="utf-8")
+        assert "reddit_session" in text
+        assert "auth_token" not in text  # X/Twitter cookie must NOT leak to Reddit!
+
+    for url in (
+        "https://twitter.com/user/status/123",
+        "https://x.com/user/status/123",
+    ):
+        out = mgr.build_job_cookie_file(sid, url, tmp_path / "out")
+        assert out is not None, f"Expected cookies to match {url}"
+        text = out.read_text(encoding="utf-8")
+        assert "auth_token" in text
+        assert "reddit_session" not in text  # Reddit cookie must NOT leak to X/Twitter!
+
+
+def test_cookie_tld_spoofing_psl_domain_validation_and_permissions(tmp_path, cookie_env):
+    mgr, shared_dir, session_root, sid, samples = cookie_env
+    (shared_dir / "youtube.txt").write_text(samples["yt_shared"], encoding="utf-8")
+
+    # 1. TLD spoofing via filename stem MUST NOT leak youtube.txt to youtube.xyz
+    assert mgr.build_job_cookie_file(sid, "https://youtube.xyz/watch?v=1", tmp_path / "out") is None
+
+    # 2. Multi-tenant public suffix isolation (my-app.github.io must NOT leak to attacker.github.io)
+    gh_cookies = "# Netscape HTTP Cookie File\nmy-app.github.io\tFALSE\t/\tTRUE\t1999999999\tsess\tpriv\n"
+    mgr.save_private_cookie(sid, "gh.txt", gh_cookies.encode("utf-8"))
+    assert mgr.build_job_cookie_file(sid, "https://my-app.github.io/v", tmp_path / "out") is not None
+    assert mgr.build_job_cookie_file(sid, "https://attacker.github.io/v", tmp_path / "out") is None
+
+    # 3. Malformed / bare-TLD / public-suffix cookie domains are rejected
+    bad_cookie_file = (
+        "# Netscape HTTP Cookie File\n"
+        ".com\tTRUE\t/\tTRUE\t1999999999\ta\t1\n"
+        ".github.io\tTRUE\t/\tTRUE\t1999999999\tb\t2\n"
+        "user@youtube.com\tTRUE\t/\tTRUE\t1999999999\tc\t3\n"
+        "youtube.com/evil\tTRUE\t/\tTRUE\t1999999999\td\t4\n"
+    )
+    assert parse_netscape_cookies(bad_cookie_file) == []
+
+    # 4. Strict 0o700 session dir and 0o600 private/prefs/job cookie file permissions
+    sess_dir = session_root / sid
+    assert stat.S_IMODE(sess_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((sess_dir / "gh.txt").stat().st_mode) == 0o600
+    assert stat.S_IMODE((sess_dir / ".prefs.json").stat().st_mode) == 0o600
+
+    job_cookie = mgr.build_job_cookie_file(sid, "https://www.youtube.com/watch?v=1", tmp_path / "out")
+    assert job_cookie is not None
+    assert stat.S_IMODE(job_cookie.stat().st_mode) == 0o600
+
+    # 5. Concurrent toggle updates do not lose preferences
+    for idx in range(6):
+        (shared_dir / f"site{idx}.txt").write_text(
+            f"# Netscape HTTP Cookie File\n.site{idx}.example\tTRUE\t/\tTRUE\t1999999999\tk\tv\n",
+            encoding="utf-8",
+        )
+
+    def _toggle(i: int) -> None:
+        assert mgr.set_cookie_enabled(sid, f"shared:site{i}.txt", False) is True
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_toggle, range(6)))
+
+    listed = {item["id"]: item["enabled"] for item in mgr.list_cookies(sid)["shared"]}
+    for idx in range(6):
+        assert listed[f"shared:site{idx}.txt"] is False
+
+
+def test_cookie_toggle_enforces_session_quota_and_skips_symlinks(tmp_path, cookie_env, monkeypatch):
+    _, shared_dir, session_root, _, samples = cookie_env
+    (shared_dir / "youtube.txt").write_text(samples["yt_shared"], encoding="utf-8")
+
+    # Symlink inside shared_dir must be ignored
+    secret_outside = tmp_path / "outside.txt"
+    secret_outside.write_text(samples["yt_shared"], encoding="utf-8")
+    (shared_dir / "link.txt").symlink_to(secret_outside)
+
+    monkeypatch.setattr(cookies_mod, "MAX_TOTAL_COOKIE_SESSIONS", 2)
+    mgr = CookieManager(shared_dir, session_root)
+
+    sid1, sid2, sid3 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    # Symlink file is neither listed nor toggleable
+    assert [c["filename"] for c in mgr.list_cookies(sid1)["shared"]] == ["youtube.txt"]
+    assert mgr.set_cookie_enabled(sid1, "shared:link.txt", False) is False
+
+    # First two sessions can create prefs; 3rd new session hits MAX_TOTAL_COOKIE_SESSIONS cap
+    assert mgr.set_cookie_enabled(sid1, "shared:youtube.txt", False) is True
+    assert mgr.set_cookie_enabled(sid2, "shared:youtube.txt", False) is True
+    with pytest.raises(ValueError, match="capacity"):
+        mgr.set_cookie_enabled(sid3, "shared:youtube.txt", False)
+    assert not (session_root / sid3).exists()
+    # Existing session sid1 can still update its own prefs
+    assert mgr.set_cookie_enabled(sid1, "shared:youtube.txt", True) is True
 
 
 def test_cookie_security_matching_dotfiles_and_no_empty_dirs(tmp_path, cookie_env):

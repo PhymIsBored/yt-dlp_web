@@ -1,4 +1,7 @@
 import io
+import os
+import stat
+import time
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -61,3 +64,43 @@ async def test_zipapp_precompile_unpacks_and_uses_unpacked_dir(test_config, writ
     prefix = mgr.command_prefix()
     assert len(prefix) == 2 and "unpacked-" in prefix[1] and (Path(prefix[1]) / "__pycache__").is_dir()
     assert store.get().ytdlp_version == "2026.12.01"
+
+
+@pytest.mark.asyncio
+async def test_active_unpacked_lease_prevents_pruning_and_cleans_stale_tmp(test_config):
+    def _write_zipapp(dest: Path, ver: str) -> None:
+        tmp_zip = dest.with_suffix(".zip")
+        with zipfile.ZipFile(tmp_zip, "w") as zf:
+            zf.writestr("__main__.py", f'import sys\nif "--version" in sys.argv: print("{ver}")\n')
+        dest.write_bytes(b"#!/usr/bin/env python3\n" + tmp_zip.read_bytes())
+        tmp_zip.unlink()
+        os.chmod(dest, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP)
+
+    test_config.ytdlp_seed_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_zipapp(test_config.ytdlp_seed_path, "2026.01.01")
+
+    # Seed a stale crashed .unpacked-* temp dir older than 10 minutes
+    stale_tmp = test_config.ytdlp_dir / ".unpacked-crashed-12345678"
+    stale_tmp.mkdir(parents=True, exist_ok=True)
+    old_ts = time.time() - 3600
+    os.utime(stale_tmp, (old_ts, old_ts))
+
+    store = SettingsStore(test_config.settings_file, "stable")
+    mgr = YtdlpManager(test_config, store)
+    await mgr.initialize()
+    assert not stale_tmp.exists()
+
+    # Hold a lease on version 1 while two newer versions are unpacked
+    with mgr.acquire_command_prefix() as leased_prefix:
+        leased_dir = Path(leased_prefix[1])
+        assert leased_dir.is_dir()
+
+        for ver in ("2026.02.01", "2026.03.01"):
+            _write_zipapp(test_config.ytdlp_bin, ver)
+            await mgr._prepare_unpacked(test_config.ytdlp_bin)
+            assert leased_dir.is_dir(), "Active leased unpacked dir must not be pruned!"
+
+    # Once lease is released, a subsequent unpack can prune the old unreferenced dir
+    _write_zipapp(test_config.ytdlp_bin, "2026.04.01")
+    await mgr._prepare_unpacked(test_config.ytdlp_bin)
+    assert not leased_dir.exists()

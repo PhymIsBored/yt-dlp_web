@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field, fields
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MediaMode = Literal["video", "audio"]
 VideoContainer = Literal["best", "mp4", "mkv", "webm"]
@@ -24,9 +25,46 @@ _UrlStr = Annotated[str, Field(min_length=1, max_length=4096)]
 _Opt32 = Annotated[str, Field(max_length=32)] | None
 
 
+def _coerce_optional_duration(value: object) -> float | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def _coerce_optional_index(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        idx = int(value)  # type: ignore[arg-type]
+        return idx if idx >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 class ProbeRequest(BaseModel):
     url: _UrlStr
     force_single: bool = False
+
+
+class PlaylistEntryInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    url: _UrlStr
+    title: Annotated[str, Field(max_length=500)] | None = None
+    thumbnail: Annotated[str, Field(max_length=2048)] | None = None
+    duration: float | None = None
+    index: int | None = None
+
+    @field_validator("duration", mode="before")
+    @classmethod
+    def _validate_duration(cls, v: object) -> float | None:
+        return _coerce_optional_duration(v)
+
+    @field_validator("index", mode="before")
+    @classmethod
+    def _validate_index(cls, v: object) -> int | None:
+        return _coerce_optional_index(v)
 
 
 class TranscodeRequest(BaseModel):
@@ -63,10 +101,15 @@ class CreateDownloadRequest(BaseModel):
     max_duration_seconds: Annotated[int, Field(ge=10)] | None = None
     download_playlist: bool = False
     playlist_title: Annotated[str, Field(max_length=300)] | None = None
-    playlist_entries: Annotated[list[dict], Field(max_length=250)] | None = None
+    playlist_entries: Annotated[list[PlaylistEntryInput], Field(max_length=250)] | None = None
     title: Annotated[str, Field(max_length=500)] | None = None
     thumbnail: Annotated[str, Field(max_length=2048)] | None = None
     duration: float | None = None
+
+    @field_validator("duration", mode="before")
+    @classmethod
+    def _validate_duration(cls, v: object) -> float | None:
+        return _coerce_optional_duration(v)
 
 
 @dataclass
@@ -93,6 +136,7 @@ class DownloadJob:
     status_detail: str | None = None
     title: str | None = None
     thumbnail: str | None = None
+    thumbnail_proxy: str | None = None
     duration: float | None = None
     source_duration: float | None = None
     from_live: bool = False

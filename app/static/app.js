@@ -109,8 +109,12 @@ const state = {
   probeData: null, probeAbort: null, probePromise: null, probeDebounce: null, lastProbedUrl: "",
   jobs: new Map(), playlists: new Map(), collapsedPlaylists: new Set(), clipDrafts: new Map(),
   openTranscodeMenuId: null, openClipCardId: null, pendingQueueRender: false, isSubmitting: false, lastQueueSig: "",
-  settings: { ytdlp_channel: "stable", max_live_duration_seconds: 14400 },
-  cookies: { shared: [], private: [] }, eventSource: null, sseFallbackTimer: null,
+  settings: {
+    ytdlp_channel: "stable", transcode_recommend_mb: 250, max_live_duration_seconds: 14400,
+    ready_ttl_seconds: 1800, cancelled_ttl_seconds: 3600, max_playlist_entries: 250,
+  },
+  cookies: { shared: [], private: [] },
+  eventSource: null, sseFallbackTimer: null, sseReconnectTimer: null, sseReconnectDelayMs: 2000,
 };
 
 async function requestJson(url, { method = "GET", body = null, signal, cache } = {}) {
@@ -219,17 +223,15 @@ function showToast(message) {
   $("toast-container").append(toast);
   setTimeout(() => toast.remove(), 3500);
 }
-function bindThumbFallback(imgEl, placeholderEl, rawUrl) {
+function bindThumbFallback(imgEl, placeholderEl, proxyUrl) {
   const show = (ok) => { setHidden(imgEl, !ok); setHidden(placeholderEl, ok); };
-  if (!rawUrl) return show(false);
-  let proxied = false;
+  if (typeof proxyUrl !== "string" || !proxyUrl.startsWith("/api/thumbnail?")) {
+    imgEl.removeAttribute("src");
+    return show(false);
+  }
   imgEl.onload = () => show(true);
-  imgEl.onerror = () => {
-    if (proxied) return show(false);
-    proxied = true;
-    imgEl.src = `/api/thumbnail?url=${encodeURIComponent(rawUrl)}`;
-  };
-  imgEl.src = rawUrl;
+  imgEl.onerror = () => show(false);
+  imgEl.src = proxyUrl;
 }
 async function copyText(text) {
   try {
@@ -377,14 +379,28 @@ function updateLiveDurationWarning() {
   setTextOrHide(warnEl, exceeds ? `Duration (${formatDurationLimit(seconds)}) exceeds the ${limitTail}`
     : (!choice && maxLimit ? `Capped by the ${limitTail}` : ""));
 }
+function getMaxPlaylistBatch() {
+  const val = Number(state.settings?.max_playlist_entries);
+  return Number.isFinite(val) && val > 0 ? Math.floor(val) : 250;
+}
 function getSelectedPlaylistEntries() {
   if (!state.probeData?.playlist) return [];
   const indices = new Set([...$$(".playlist-entry-checkbox:checked")].map((cb) => Number(cb.dataset.index)));
   return state.probeData.playlist.entries.filter((entry) => indices.has(entry.index));
 }
 function updatePlaylistSelectionSummary() {
-  const total = state.probeData?.playlist?.entries?.length || 0;
-  $("playlist-selected-summary").textContent = `${getSelectedPlaylistEntries().length} of ${total} videos selected`;
+  const entries = state.probeData?.playlist?.entries || [];
+  const total = entries.length;
+  const totalAvailable = state.probeData?.playlist?.total_count || total;
+  const maxBatch = getMaxPlaylistBatch();
+  const checks = [...$$(".playlist-entry-checkbox")];
+  const selected = checks.filter((cb) => cb.checked).length;
+  const atLimit = selected >= maxBatch;
+  checks.forEach((cb) => { cb.disabled = !cb.checked && atLimit; });
+  let text = `${selected} of ${total} videos selected`;
+  if (total > maxBatch) text += ` (max ${maxBatch} per batch)`;
+  else if (totalAvailable > total) text += ` (showing first ${total} of ${totalAvailable})`;
+  $("playlist-selected-summary").textContent = text;
   updateSubmitLabel();
 }
 
@@ -409,7 +425,7 @@ function renderProbePreview() {
       ? [data.site_key, `${item.count} videos`]
       : [item.site_key, item.uploader, item.best_audio_size && state.mode === "audio" && `Audio ~${formatBytes(item.best_audio_size)}`]
     ).concat(data.cookies_applied && "Cookies active").filter(Boolean).join(" · ");
-    bindThumbFallback($("preview-thumb"), $("preview-thumb-placeholder"), item.thumbnail);
+    bindThumbFallback($("preview-thumb"), $("preview-thumb-placeholder"), item.thumbnail_proxy);
     setResolutionOptions(showingPlaylist ? null : item.resolutions, showingPlaylist ? null : item.best_video_size);
     setHidden("preview-live-badge", !isLive);
     setTextOrHide("preview-duration-badge", showingPlaylist ? `${item.count} items` : (!isLive && item.duration ? formatDuration(item.duration) : ""));
@@ -417,8 +433,11 @@ function renderProbePreview() {
       state.liveAutoActivated = false;
       setDrawerOpen("clip", false);
       setDrawerOpen("live", false);
-      $("playlist-entries-list").replaceChildren(...item.entries.map((entry) => h("label.playlist-entry-row",
-        h("input.playlist-entry-checkbox", { type: "checkbox", checked: true, dataset: { index: String(entry.index) }, onchange: updatePlaylistSelectionSummary }),
+      const maxBatch = getMaxPlaylistBatch();
+      $("playlist-entries-list").replaceChildren(...item.entries.map((entry, idx) => h("label.playlist-entry-row",
+        h("input.playlist-entry-checkbox", {
+          type: "checkbox", checked: idx < maxBatch, dataset: { index: String(entry.index) }, onchange: updatePlaylistSelectionSummary,
+        }),
         h("span.playlist-entry-dur", `${entry.index}.`),
         h("span.playlist-entry-title", entry.title || entry.url),
         entry.duration > 0 && h("span.playlist-entry-dur", formatDuration(entry.duration)),
@@ -502,7 +521,9 @@ function formatTelemetryText(job) {
   const parts = {
     queued: ["Queued — waiting for available slot"],
     starting: [job.status_detail || "Fetching media stream…"],
-    processing: ["Finalizing / merging media with ffmpeg…"],
+    processing: isClip && Number.isFinite(job.progress) && job.progress < 100
+      ? [job.exact_cut ? "Clipping & re-encoding" : "Clipping media", `${job.progress.toFixed(1)}%`, job.transcode_speed]
+      : [job.status_detail || "Finalizing / merging media with ffmpeg…"],
     ready: ["Ready to download", ...fileTail],
     downloaded: [`Saved — kept on server for ${ttlLabel} or until dismissed`, ...fileTail],
     cancelled: [job.resumable ? "Partial file kept on server — click Resume to continue, or Dismiss to delete"
@@ -525,12 +546,16 @@ function applyProgressBar(fill, progress) {
   fill.classList.toggle("indeterminate", !known);
   fill.style.width = known ? `${clamp(progress, 0, 100)}%` : "";
 }
-const cardMetaKey = (job) => `${job.status}|${job.title || job.url}|${job.thumbnail || ""}|${job.duration ? Math.round(job.duration) : ""}`;
+const cardMetaKey = (job) => `${job.status}|${job.title || job.url}|${job.thumbnail_proxy || ""}|${job.duration ? Math.round(job.duration) : ""}`;
 function patchProgressInPlace(job) {
   const card = document.querySelector(`.job-card[data-job-id="${CSS.escape(job.id)}"]`);
   if (!card || card.dataset.metaKey !== cardMetaKey(job) || !isProgressStatus(job.status)) return false;
   const fill = card.querySelector(".progress-fill");
-  if (fill && (job.status === "downloading" || job.status === "transcoding")) applyProgressBar(fill, job.progress);
+  const isClipProcessing = job.status === "processing" && isClipJob(job);
+  if (fill && (job.status === "downloading" || job.status === "transcoding" || isClipProcessing)) {
+    const pct = isClipProcessing ? (Number.isFinite(job.progress) && job.progress < 100 ? job.progress : null) : job.progress;
+    applyProgressBar(fill, pct);
+  }
   const tel = card.querySelector(".job-telemetry");
   if (tel) tel.textContent = formatTelemetryText(job);
   return true;
@@ -538,13 +563,17 @@ function patchProgressInPlace(job) {
 
 function buildJobProgress(job) {
   if (!isActiveStatus(job.status)) return null;
+  const isClip = !job.is_live && isClipJob(job);
   const fill = h("div.progress-fill");
-  if (job.status === "recording" || job.status === "processing") fill.classList.add(job.status);
-  else if (job.status === "downloading" || job.status === "transcoding") {
+  if (job.status === "recording") fill.classList.add("recording");
+  else if (job.status === "processing") {
+    if (isClip) applyProgressBar(fill, Number.isFinite(job.progress) && job.progress < 100 ? job.progress : null);
+    else fill.classList.add("processing");
+  } else if (job.status === "downloading" || job.status === "transcoding") {
     if (job.status === "transcoding") fill.classList.add("transcoding");
     applyProgressBar(fill, job.progress);
   } else fill.classList.add("indeterminate");
-  if (job.is_live || !isClipJob(job)) return h("div.progress-track", fill);
+  if (!isClip) return h("div.progress-track", fill);
   const totalDur = job.source_duration || job.duration;
   const geom = computeClipGeometry(job.clip_start, job.clip_end, totalDur);
   const isTranscoding = job.status === "transcoding";
@@ -562,7 +591,8 @@ function buildJobProgress(job) {
 }
 
 function buildJobActions(job) {
-  const jobApi = (suffix, method = "POST", body = null) => apiJson(`/api/downloads/${job.id}${suffix}`, method, body);
+  const jobUrl = `/api/downloads/${encodeURIComponent(job.id)}`;
+  const jobApi = (suffix, method = "POST", body = null) => apiJson(`${jobUrl}${suffix}`, method, body);
   const cancel = () => smBtn("btn-danger-soft", "Cancel", () => jobApi("/cancel"));
   const dismiss = (title) => smBtn("btn-ghost", "Dismiss", () => { clearJobUi(job.id); jobApi("", "DELETE"); }, { title });
   if (job.status === "recording") return h("div.job-actions", smBtn("btn-success", "Stop & Save", () => jobApi("/stop-save")), cancel());
@@ -573,7 +603,7 @@ function buildJobActions(job) {
   }
   if (job.status !== "ready" && job.status !== "downloaded") return h("div.job-actions");
   const done = job.status === "downloaded";
-  const fileUrl = `/api/downloads/${encodeURIComponent(job.id)}/file`;
+  const fileUrl = `${jobUrl}/file`;
   const sized = (label, sz) => (sz ? `${label} (${formatBytes(sz)})` : label);
   const toggle = (key, open) => (e) => {
     e.stopPropagation();
@@ -581,7 +611,7 @@ function buildJobActions(job) {
     state[key] = open ? null : job.id;
     rerenderQueue();
   };
-  const isLarge = !job.transcoded_preset && job.final_size >= (state.settings.transcode_recommend_mb || 250) * 1024 * 1024;
+  const isLarge = Boolean(!job.transcoded_preset && job.final_size && job.final_size >= (state.settings.transcode_recommend_mb || 250) * 1024 * 1024);
   const menuOpen = state.openTranscodeMenuId === job.id;
   const clipOpen = state.openClipCardId === job.id;
   return h("div.job-actions",
@@ -675,7 +705,7 @@ function buildJobClipDrawer(job) {
 function createJobCard(job) {
   const img = h("img.hidden", { alt: "", referrerPolicy: "no-referrer" });
   const ph = h("div.thumb-placeholder", makeIcon(job.mode === "audio" ? "audio" : "video"));
-  bindThumbFallback(img, ph, job.thumbnail);
+  bindThumbFallback(img, ph, job.thumbnail_proxy);
   const hasSavings = Boolean(job.transcoded_preset && job.original_size && job.final_size && job.original_size > job.final_size);
   const savingsPct = hasSavings ? Math.round((1 - job.final_size / job.original_size) * 100) : 0;
   const titleText = job.title || job.url;
@@ -710,6 +740,7 @@ function createPlaylistCard(group, jobs) {
   const doneCount = jobs.filter((j) => j.status === "downloaded").length;
   const collapsed = state.collapsedPlaylists.has(group.id);
   const downloadable = readyCount + doneCount;
+  const groupUrl = `/api/playlists/${encodeURIComponent(group.id)}`;
   const summary = [`${jobs.length} items`, readyCount && `${readyCount} ready`, activeCount && `${activeCount} active`, doneCount && `${doneCount} saved`]
     .filter(Boolean).join(" · ");
   return h("div.playlist-card", { dataset: { groupId: group.id } },
@@ -723,9 +754,9 @@ function createPlaylistCard(group, jobs) {
       ),
       h("div.playlist-card-actions",
         downloadable > 0 && dlLink(readyCount > 0 ? "btn-success" : "btn-secondary",
-          `/api/playlists/${encodeURIComponent(group.id)}/zip`, `${readyCount > 0 ? "Download ZIP" : "Download ZIP again"} (${downloadable})`),
-        activeCount > 0 && smBtn("btn-danger-soft", "Cancel all", () => apiJson(`/api/playlists/${group.id}/cancel`, "POST")),
-        smBtn("btn-ghost", "Dismiss all", () => apiJson(`/api/playlists/${group.id}`, "DELETE")),
+          `${groupUrl}/zip`, `${readyCount > 0 ? "Download ZIP" : "Download ZIP again"} (${downloadable})`),
+        activeCount > 0 && smBtn("btn-danger-soft", "Cancel all", () => apiJson(`${groupUrl}/cancel`, "POST")),
+        smBtn("btn-ghost", "Dismiss all", () => apiJson(groupUrl, "DELETE")),
       ),
     ),
     !collapsed && h("div.playlist-card-items", [...jobs].sort((a, b) => (a.playlist_index || 0) - (b.playlist_index || 0)).map(createJobCard)),
@@ -864,26 +895,57 @@ function renderCookieGuideAddons() {
   )));
 }
 
+function stopSseReconnect() {
+  if (state.sseReconnectTimer) { clearTimeout(state.sseReconnectTimer); state.sseReconnectTimer = null; }
+}
+function scheduleSseReconnect() {
+  if (state.sseReconnectTimer) return;
+  const delay = state.sseReconnectDelayMs;
+  state.sseReconnectDelayMs = Math.min(15000, Math.round(state.sseReconnectDelayMs * 1.8));
+  state.sseReconnectTimer = setTimeout(() => { state.sseReconnectTimer = null; connectSSE(); }, delay);
+}
+function setSseFallback(active) {
+  if (!active && state.sseFallbackTimer) { clearInterval(state.sseFallbackTimer); state.sseFallbackTimer = null; }
+  else if (active && !state.sseFallbackTimer) {
+    state.sseFallbackTimer = setInterval(() => fetchJson("/api/queue").then((snap) => snap && applyQueueSnapshot(snap)), 2000);
+  }
+}
+
 function applyQueueSnapshot(snap, { forceIfEmpty = false } = {}) {
   const nextPlaylists = new Map((snap.playlists || []).map((pl) => [pl.id, pl]));
   const nextJobs = new Map((snap.jobs || []).map((job) => [job.id, job]));
+  for (const jobId of [...state.clipDrafts.keys()]) {
+    if (!nextJobs.has(jobId)) state.clipDrafts.delete(jobId);
+  }
+  for (const gid of [...state.collapsedPlaylists]) {
+    if (!nextPlaylists.has(gid)) state.collapsedPlaylists.delete(gid);
+  }
+  if (state.openClipCardId && !nextJobs.has(state.openClipCardId)) state.openClipCardId = null;
+  if (state.openTranscodeMenuId && !nextJobs.has(state.openTranscodeMenuId)) state.openTranscodeMenuId = null;
   applySettings(snap.settings);
   const sig = queueSignature(nextJobs, nextPlaylists);
   Object.assign(state, { playlists: nextPlaylists, jobs: nextJobs });
   if (sig !== state.lastQueueSig || (forceIfEmpty && $("queue-list").children.length === 0)) renderQueue();
 }
 function connectSSE() {
+  stopSseReconnect();
   state.eventSource?.close();
   const es = new EventSource("/api/events");
   state.eventSource = es;
-  const setFallback = (active) => {
-    if (!active && state.sseFallbackTimer) { clearInterval(state.sseFallbackTimer); state.sseFallbackTimer = null; }
-    else if (active && !state.sseFallbackTimer) {
-      state.sseFallbackTimer = setInterval(() => fetchJson("/api/queue").then((snap) => snap && applyQueueSnapshot(snap)), 2000);
-    }
+  es.onopen = () => {
+    if (state.eventSource !== es) return;
+    state.sseReconnectDelayMs = 2000;
+    setHidden("sse-status", true);
+    setSseFallback(false);
+    stopSseReconnect();
   };
-  es.onopen = () => { setHidden("sse-status", true); setFallback(false); };
-  es.onerror = () => { setHidden("sse-status", false); setFallback(true); };
+  es.onerror = () => {
+    if (state.eventSource !== es) return;
+    setHidden("sse-status", false);
+    setSseFallback(true);
+    // If server returned 503/429 (e.g. restart), browser permanently transitions EventSource to CLOSED
+    if (es.readyState === EventSource.CLOSED) scheduleSseReconnect();
+  };
   Object.entries({
     snapshot: (data) => applyQueueSnapshot(data, { forceIfEmpty: true }),
     job_updated: (job) => { state.jobs.set(job.id, job); if (!patchProgressInPlace(job)) renderQueue(); },
@@ -1003,9 +1065,7 @@ function setupEventListeners() {
   Object.entries({
     "theme-toggle-btn": () => setTheme(getTheme() === "dark" ? "light" : "dark"),
     "clear-url-btn": () => { urlInput.value = ""; scheduleProbe(); urlInput.focus(); },
-    "clear-finished-btn": () => Promise.all(
-      [...state.jobs.values()].filter((j) => CLEARABLE_STATUSES.has(j.status)).map((j) => apiJson(`/api/downloads/${j.id}`, "DELETE")),
-    ),
+    "clear-finished-btn": () => apiJson("/api/session/cleanup-ephemeral?include_failed=true", "POST"),
     "update-ytdlp-now-btn": async () =>
       applySettings(await apiJson("/api/settings/update-now", "POST", null, "Failed to start yt-dlp update."), "Checking for yt-dlp updates…"),
     "cookie-browse-btn": () => fileInput.click(),
@@ -1053,8 +1113,14 @@ function setupEventListeners() {
         : (active ? false : state.liveAutoActivated);
       syncFormControls();
     } else if (d.selectAll !== undefined) {
-      $$(".playlist-entry-checkbox").forEach((cb) => { cb.checked = d.selectAll === "1"; });
+      const selectAll = d.selectAll === "1";
+      const maxBatch = getMaxPlaylistBatch();
+      const boxes = [...$$(".playlist-entry-checkbox")];
+      boxes.forEach((cb, idx) => { cb.checked = selectAll && idx < maxBatch; });
       updatePlaylistSelectionSummary();
+      if (selectAll && boxes.length > maxBatch) {
+        showToast(`Selected first ${maxBatch} items (maximum per batch)`);
+      }
     } else if (d.themeChoice) setTheme(d.themeChoice);
     else if (d.mode) { applyMode(d.mode); saveFormatPrefs(); if (state.probeData) renderProbePreview(); }
     else if (d.liveStart) setLiveStart(d.liveStart);
