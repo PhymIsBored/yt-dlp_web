@@ -8,24 +8,31 @@ import importlib.util
 import logging
 import os
 import shutil
-import signal
 import sys
 import threading
 import time
 import uuid
 import zipfile
+from asyncio import to_thread
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import Awaitable, Callable, Iterator
 
 from croniter import croniter
 
-from app.config import AppConfig, Channel, SettingsStore, terminate_process_group
+from app.config import (
+    AppConfig,
+    Channel,
+    SettingsStore,
+    cancel_tasks,
+    check,
+    require,
+    run_subprocess,
+    sweep_dir,
+    write_private_file,
+)
 
-logger = logging.getLogger(__name__)
-
-IMPERSONATE_FALLBACK_TARGET = "chrome"
+logger, IMPERSONATE_FALLBACK_TARGET = logging.getLogger(__name__), "chrome"
 _IMPERSONATE_MARKERS = (
     "http error 403",
     "403: forbidden",
@@ -34,7 +41,7 @@ _IMPERSONATE_MARKERS = (
     "cloudflare",
     "unable to access the reddit api",
 )
-_STATUS_CONFIG_KEYS = (
+_STATUS_KEYS = (
     "allow_settings_update",
     "transcode_recommend_mb",
     "max_concurrent_downloads",
@@ -44,385 +51,227 @@ _STATUS_CONFIG_KEYS = (
     "ready_ttl_seconds",
     "cancelled_ttl_seconds",
 )
-MAX_SHORT_CMD_STDOUT_BYTES = 2 * 1024 * 1024
-MAX_SHORT_CMD_STDERR_BYTES = 512 * 1024
-STALE_UNPACK_TMP_SECONDS = 600.0
 
 
 def should_retry_with_impersonate(error_text: str) -> bool:
-    """Return True if a yt-dlp failure looks like a TLS/bot 403 block that browser impersonation can bypass."""
-    lower = (error_text or "").lower()
-    return any(marker in lower for marker in _IMPERSONATE_MARKERS)
+    return any(m in (error_text or "").lower() for m in _IMPERSONATE_MARKERS)
 
 
-def _exec_prefix_for(path: Path) -> list[str]:
-    """Return argv prefix to run a yt-dlp binary (invokes via sys.executable for Python scripts/zipapps)."""
+def _exec_prefix(path: Path) -> list[str]:
     with suppress(OSError), path.open("rb") as fh:
         if (head := fh.read(64)).startswith(b"#!") and b"python" in head.lower():
             return [sys.executable, str(path)]
     return [str(path)]
 
 
-async def _read_capped(stream: asyncio.StreamReader, max_bytes: int) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while chunk := await stream.read(65536):
-        if total < max_bytes:
-            take = chunk[: max_bytes - total]
-            chunks.append(take)
-            total += len(take)
-    return b"".join(chunks)
-
-
-async def _run_short_cmd(cmd: list[str], timeout: float) -> tuple[int, bytes, bytes]:
-    """Run a subprocess in its own process group with bounded output buffers and clean kill+reap on timeout/cancel."""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    stdout_task = asyncio.create_task(_read_capped(proc.stdout, MAX_SHORT_CMD_STDOUT_BYTES))
-    stderr_task = asyncio.create_task(_read_capped(proc.stderr, MAX_SHORT_CMD_STDERR_BYTES))
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(asyncio.gather(stdout_task, stderr_task), timeout=timeout)
-        await proc.wait()
-        return proc.returncode or 0, stdout_b, stderr_b
-    except BaseException:
-        stdout_task.cancel()
-        stderr_task.cancel()
-        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-        await terminate_process_group(proc, signal.SIGKILL, grace_seconds=1.0)
-        raise
+def _short(cmd: list[str], timeout: float):
+    return run_subprocess(cmd, timeout, max_stdout=2 * 1024 * 1024, max_stderr=512 * 1024)
 
 
 class YtdlpManager:
-    """Manages standalone yt-dlp zipapp binary, atomic stable/nightly switching, and cron auto-updates."""
-
-    def __init__(
-        self,
-        config: AppConfig,
-        settings_store: SettingsStore,
-        on_status_change: Callable[[dict], Awaitable[None]] | None = None,
-    ) -> None:
-        self._config, self._settings, self._on_status_change = config, settings_store, on_status_change
-        self._lock = asyncio.Lock()
-        self._updating = False
-        self._update_task: asyncio.Task | None = None
-        self._cron_task: asyncio.Task | None = None
-        self._effective_cron = self._validate_cron(config.update_cron)
-        self._next_update_at: float | None = None
-        self._fallback_binary: Path | None = None
-        self._unpacked_dir: Path | None = None
-        self._impersonate_supported: bool | None = None
-        self._unpacked_ref_lock = threading.Lock()
-        self._active_unpacked_refs: dict[Path, int] = {}
+    def __init__(self, config: AppConfig, settings_store: SettingsStore, on_status_change=None) -> None:
+        self._config = config
+        self._settings = settings_store
+        self._on_change = on_status_change
+        self._lock, self._updating, self._ref_lock, self._refs = asyncio.Lock(), False, threading.Lock(), {}
+        self._update_task = self._cron_task = self._next_at = self._fallback = self._unpacked = (
+            self._impersonate_supported
+        ) = None
+        try:
+            croniter(config.update_cron)
+            self._cron = config.update_cron
+        except Exception:
+            logger.warning("Invalid YTDLP_UPDATE_CRON=%r, falling back to '0 4 * * *'", config.update_cron)
+            self._cron = "0 4 * * *"
 
     @property
     def is_updating(self) -> bool:
         return self._updating or self._lock.locked()
 
-    @staticmethod
-    def _validate_cron(expr: str) -> str:
-        try:
-            croniter(expr)
-            return expr
-        except Exception:
-            logger.warning("Invalid YTDLP_UPDATE_CRON=%r, falling back to '0 4 * * *'", expr)
-            return "0 4 * * *"
-
     @property
     def binary_path(self) -> Path:
-        bin_p, fb = self._config.ytdlp_bin, self._fallback_binary
-        return fb if not bin_p.is_file() and fb and fb.is_file() else bin_p
+        return (
+            fb
+            if not self._config.ytdlp_bin.is_file() and (fb := self._fallback) and fb.is_file()
+            else self._config.ytdlp_bin
+        )
 
     def _prepare_unpacked_sync(self, zip_path: Path) -> Path | None:
-        """Unpack zipimport yt-dlp & compile .pyc bytecode once for ~5x faster subprocess startup."""
         if not zip_path.is_file() or not zipfile.is_zipfile(zip_path):
             return None
-
-        ytdlp_dir = self._config.ytdlp_dir
-        digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()[:16]
-        target_dir = ytdlp_dir / f"unpacked-{digest}"
-
-        if not (target_dir / "__main__.py").is_file():
-            tmp_dir = ytdlp_dir / f".unpacked-{digest}-{uuid.uuid4().hex[:8]}"
+        ydir, digest = self._config.ytdlp_dir, hashlib.sha256(zip_path.read_bytes()).hexdigest()[:16]
+        target = ydir / f"unpacked-{digest}"
+        if not (target / "__main__.py").is_file():
+            tmp = ydir / f".unpacked-{digest}-{uuid.uuid4().hex[:8]}"
             try:
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    zf.extractall(tmp_dir)
-                compileall.compile_dir(str(tmp_dir), quiet=1, force=False)
-                if not target_dir.exists():
-                    os.replace(tmp_dir, target_dir)
+                with zipfile.ZipFile(zip_path) as zf:
+                    zf.extractall(tmp)
+                compileall.compile_dir(str(tmp), quiet=1)
+                if not target.exists():
+                    os.replace(tmp, target)
             except Exception as exc:
-                logger.warning("Failed precompiling yt-dlp zipapp (will run zipapp directly): %s", exc)
+                logger.warning("Failed precompiling yt-dlp zipapp: %s", exc)
                 return None
             finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-
-        # Refresh mtime on active dir so reuse always counts as most recent
+                shutil.rmtree(tmp, ignore_errors=True)
         with suppress(OSError):
-            os.utime(target_dir, None)
-
-        # Prune stale crashed .unpacked-* temp dirs and older unpacked-* dirs not referenced by active jobs
-        now = time.time()
+            os.utime(target, None)
+        with self._ref_lock:
+            pinned = {p for p, c in self._refs.items() if c > 0}
+        sweep_dir(ydir, min_age=600.0, now=time.time(), prefix=".unpacked-")
         with suppress(OSError):
-            with self._unpacked_ref_lock:
-                pinned = {p for p, count in self._active_unpacked_refs.items() if count > 0}
-
-            for entry in list(ytdlp_dir.iterdir()):
-                if entry.is_dir() and entry.name.startswith(".unpacked-"):
-                    with suppress(OSError):
-                        if now - entry.stat().st_mtime > STALE_UNPACK_TMP_SECONDS:
-                            shutil.rmtree(entry, ignore_errors=True)
-
-            unpacked_dirs = sorted(
-                (p for p in ytdlp_dir.iterdir() if p.is_dir() and p.name.startswith("unpacked-")),
+            for old in sorted(
+                (p for p in ydir.iterdir() if p.is_dir() and p.name.startswith("unpacked-")),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
-            )
-            for old_dir in unpacked_dirs[2:]:
-                if old_dir != target_dir and old_dir not in pinned:
-                    shutil.rmtree(old_dir, ignore_errors=True)
-
-        return target_dir
+            )[2:]:
+                if old != target and old not in pinned:
+                    shutil.rmtree(old, ignore_errors=True)
+        return target
 
     async def _prepare_unpacked(self, zip_path: Path) -> None:
-        unpacked = await asyncio.to_thread(self._prepare_unpacked_sync, zip_path)
-        self._unpacked_dir = unpacked
-        self._impersonate_supported = None
-        if unpacked:
-            logger.info("Precompiled yt-dlp ready at %s", unpacked.name)
+        self._unpacked, self._impersonate_supported = await to_thread(self._prepare_unpacked_sync, zip_path), None
 
     def has_impersonate_support(self) -> bool:
-        """Return True if the active yt-dlp binary supports browser TLS impersonation."""
         if self._impersonate_supported is None:
             cmd = self.command_prefix()
             self._impersonate_supported = bool(
-                cmd and cmd[0] == sys.executable and importlib.util.find_spec("curl_cffi") is not None
+                cmd and cmd[0] == sys.executable and importlib.util.find_spec("curl_cffi")
             )
         return self._impersonate_supported
 
-    async def _probe_impersonate_support(self) -> bool:
-        """Ask the active yt-dlp binary directly whether our impersonation target is available."""
-        if not self.binary_path.is_file():
-            self._impersonate_supported = False
-            return False
+    async def _refresh(self, path: Path) -> None:
+        await self._prepare_unpacked(path)
         try:
             with self.acquire_command_prefix() as prefix:
-                rc, stdout_b, stderr_b = await _run_short_cmd(
-                    [*prefix, "--list-impersonate-targets"],
-                    timeout=15,
-                )
-            output = stdout_b.decode("utf-8", errors="replace") + "\n" + stderr_b.decode("utf-8", errors="replace")
-            target_prefix = IMPERSONATE_FALLBACK_TARGET.lower()
-            supported = rc == 0 and any(
-                target_prefix in line.lower() and "unavailable" not in line.lower()
-                for line in output.splitlines()
+                rc, out, err = await _short([*prefix, "--list-impersonate-targets"], 15)
+            self._impersonate_supported = rc == 0 and any(
+                IMPERSONATE_FALLBACK_TARGET in ln.lower() and "unavailable" not in ln.lower()
+                for ln in (out + "\n" + err).splitlines()
             )
-            self._impersonate_supported = supported
-            logger.info(
-                "yt-dlp browser impersonation (%s): %s",
-                IMPERSONATE_FALLBACK_TARGET,
-                "available" if supported else "unavailable",
-            )
-            return supported
-        except Exception as exc:
-            logger.warning("Failed checking yt-dlp impersonation support: %s", exc)
+        except Exception:
             self._impersonate_supported = False
-            return False
 
     def command_prefix(self) -> list[str]:
-        """Return argv prefix to execute yt-dlp fast (prefers precompiled unpacked dir over zipimport)."""
-        if self._unpacked_dir and (self._unpacked_dir / "__main__.py").is_file():
-            return [sys.executable, str(self._unpacked_dir)]
-        return _exec_prefix_for(self.binary_path)
+        return (
+            [sys.executable, str(self._unpacked)]
+            if self._unpacked and (self._unpacked / "__main__.py").is_file()
+            else _exec_prefix(self.binary_path)
+        )
 
     @contextlib.contextmanager
-    def acquire_command_prefix(self) -> Iterator[list[str]]:
-        """Acquire a lease on the current unpacked directory so concurrent updates cannot prune it mid-job."""
-        leased: Path | None = None
-        with self._unpacked_ref_lock:
-            candidate = self._unpacked_dir
-            if candidate and (candidate / "__main__.py").is_file():
-                leased = candidate
-                self._active_unpacked_refs[leased] = self._active_unpacked_refs.get(leased, 0) + 1
+    def acquire_command_prefix(self):
+        leased = None
+        with self._ref_lock:
+            if (cand := self._unpacked) and (cand / "__main__.py").is_file():
+                leased = cand
+                self._refs[leased] = self._refs.get(leased, 0) + 1
         try:
-            yield [sys.executable, str(leased)] if leased is not None else _exec_prefix_for(self.binary_path)
+            yield [sys.executable, str(leased)] if leased else _exec_prefix(self.binary_path)
         finally:
-            if leased is not None:
-                with self._unpacked_ref_lock:
-                    rem = self._active_unpacked_refs.get(leased, 1) - 1
-                    if rem <= 0:
-                        self._active_unpacked_refs.pop(leased, None)
+            if leased:
+                with self._ref_lock:
+                    if (rem := self._refs.get(leased, 1) - 1) <= 0:
+                        self._refs.pop(leased, None)
                     else:
-                        self._active_unpacked_refs[leased] = rem
+                        self._refs[leased] = rem
 
     async def initialize(self) -> None:
-        """Seed yt-dlp binary into /data/yt-dlp if needed and read its current version."""
         self._config.ytdlp_dir.mkdir(parents=True, exist_ok=True)
         target = self._config.ytdlp_bin
-
         if not target.is_file():
             if self._config.ytdlp_seed_path.is_file():
-                def _seed_sync() -> None:
-                    tmp = self._config.ytdlp_dir / f".yt-dlp.seed-{uuid.uuid4().hex[:8]}"
-                    shutil.copy2(self._config.ytdlp_seed_path, tmp)
-                    os.chmod(tmp, 0o755)
-                    os.replace(tmp, target)
-
-                await asyncio.to_thread(_seed_sync)
-                logger.info("Seeded yt-dlp binary from %s to %s", self._config.ytdlp_seed_path, target)
-            elif system_bin := shutil.which("yt-dlp"):
-                self._fallback_binary = Path(system_bin)
-                logger.info("Using system yt-dlp binary at %s", self._fallback_binary)
-            else:
-                logger.warning("No yt-dlp binary found at %s or PATH", target)
-
+                await to_thread(lambda: write_private_file(target, self._config.ytdlp_seed_path.read_bytes(), 0o755))
+            elif sb := shutil.which("yt-dlp"):
+                self._fallback = Path(sb)
         if self.binary_path.is_file():
-            await self._prepare_unpacked(self.binary_path)
-            await self._probe_impersonate_support()
-
-        if version := await self.read_version():
-            self._settings.update(ytdlp_version=version)
-            logger.info(
-                "yt-dlp ready: version=%s channel=%s cron=%r",
-                version,
-                self._settings.get().ytdlp_channel,
-                self._effective_cron,
-            )
+            await self._refresh(self.binary_path)
+        if ver := await self.read_version():
+            self._settings.update(ytdlp_version=ver)
 
     async def read_version(self, bin_path: Path | None = None) -> str | None:
-        path = bin_path or self.binary_path
-        if not path.is_file():
+        if not (path := bin_path or self.binary_path).is_file():
             return None
-        try:
-            rc, stdout, _ = await _run_short_cmd([*_exec_prefix_for(path), "--version"], timeout=15)
-            if rc == 0 and (lines := stdout.decode("utf-8", errors="replace").strip().splitlines()):
+        with suppress(Exception):
+            rc, out, _ = await _short([*_exec_prefix(path), "--version"], 15)
+            if rc == 0 and (lines := out.strip().splitlines()):
                 return lines[0]
-        except Exception as exc:
-            logger.warning("Failed reading yt-dlp version from %s: %s", path, exc)
         return None
 
     def get_status(self) -> dict:
         return {
             **self._settings.get().to_dict(),
             "updating": self._updating,
-            "update_cron": self._effective_cron,
-            "next_update_at": self._next_update_at,
-            **{k: getattr(self._config, k) for k in _STATUS_CONFIG_KEYS},
+            "update_cron": self._cron,
+            "next_update_at": self._next_at,
+            **{k: getattr(self._config, k) for k in _STATUS_KEYS},
             "max_playlist_entries": 250,
         }
 
-    async def _emit_status(self) -> None:
-        if self._on_status_change:
+    async def _emit(self) -> None:
+        if self._on_change:
             try:
-                await self._on_status_change(self.get_status())
+                await self._on_change(self.get_status())
             except Exception:
                 logger.exception("Error broadcasting yt-dlp settings update")
 
-    def start_background_update(
-        self,
-        *,
-        channel: Channel | None = None,
-        reason: str = "manual",
-    ) -> tuple[bool, dict]:
-        """Trigger a single background update; returns (False, status) if an update is already running."""
+    def start_background_update(self, *, channel: Channel | None = None, reason: str = "manual") -> tuple[bool, dict]:
         if self.is_updating:
             return False, self.get_status()
+        self._update_task = asyncio.create_task(self.update_now(channel, reason), name="ytdlp-update")
         self._updating = True
-        task_name = "ytdlp-channel-switch" if channel else "ytdlp-manual-update"
-        task = asyncio.create_task(self.update_now(channel=channel, reason=reason), name=task_name)
 
-        def _on_done(t: asyncio.Task) -> None:
+        def _done(t):
             if not self._lock.locked():
                 self._updating = False
-            if not t.cancelled() and (exc := t.exception()):
-                logger.error("Background yt-dlp update task failed: %s", exc)
+            if not t.cancelled() and t.exception():
+                logger.error("Background yt-dlp update failed: %s", t.exception())
 
-        task.add_done_callback(_on_done)
-        self._update_task = task
+        self._update_task.add_done_callback(_done)
         return True, self.get_status()
 
     async def set_channel_and_update(self, channel: Channel) -> dict:
-        return await self.update_now(channel=channel, reason=f"channel switch ({channel})")
+        return await self.update_now(channel, f"channel switch ({channel})")
 
     async def update_now(
-        self,
-        channel: Channel | None = None,
-        reason: str = "manual",
-        *,
-        skip_if_busy: bool = False,
+        self, channel: Channel | None = None, reason: str = "manual", *, skip_if_busy: bool = False
     ) -> dict:
         if skip_if_busy and self.is_updating:
             return self.get_status()
         async with self._lock:
-            target_channel = channel or self._settings.get().ytdlp_channel
-            self._updating = True
-            self._settings.update(
-                last_update_status="updating",
-                last_update_message=f"Updating to {target_channel} ({reason})…",
-            )
-            await self._emit_status()
-
-            staging_path = self._config.ytdlp_dir / f"yt-dlp.updating-{uuid.uuid4().hex[:8]}"
+            ch, self._updating = channel or self._settings.get().ytdlp_channel, True
+            self._settings.update(last_update_status="updating", last_update_message=f"Updating to {ch} ({reason})…")
+            await self._emit()
+            staging = self._config.ytdlp_dir / f"yt-dlp.updating-{uuid.uuid4().hex[:8]}"
             try:
-                source_bin = self.binary_path
-                if not source_bin.is_file():
-                    raise RuntimeError("yt-dlp binary is not installed.")
-
-                def _stage_sync() -> None:
-                    shutil.copy2(source_bin, staging_path)
-                    os.chmod(staging_path, 0o755)
-
-                await asyncio.to_thread(_stage_sync)
-
-                # Use "<channel>@latest" so switching from nightly back to stable downgrades cleanly,
-                # while staying up-to-date on the same channel remains a no-op.
-                cmd = [*_exec_prefix_for(staging_path), "--update-to", f"{target_channel}@latest"]
-                rc, stdout_b, stderr_b = await _run_short_cmd(cmd, timeout=180)
-                output = (
-                    stdout_b.decode("utf-8", errors="replace").strip()
-                    + "\n"
-                    + stderr_b.decode("utf-8", errors="replace").strip()
-                ).strip()
-                if rc != 0:
-                    raise RuntimeError(output or f"yt-dlp updater exited with code {rc}")
-
-                new_version = await self.read_version(staging_path)
-                if not new_version:
-                    raise RuntimeError("Updated yt-dlp binary failed version verification.")
-
-                def _promote_sync() -> None:
-                    os.chmod(staging_path, 0o755)
-                    os.replace(staging_path, self._config.ytdlp_bin)
-
-                await asyncio.to_thread(_promote_sync)
-                self._fallback_binary = None
-                await self._prepare_unpacked(self._config.ytdlp_bin)
-                await self._probe_impersonate_support()
-
-                last_line = output.splitlines()[-1] if output else f"Updated to {new_version}"
+                src = self.binary_path
+                check(src.is_file(), "yt-dlp binary is not installed.", RuntimeError)
+                await to_thread(lambda: (shutil.copy2(src, staging), os.chmod(staging, 0o755)))
+                rc, out, err = await _short([*_exec_prefix(staging), "--update-to", f"{ch}@latest"], 180)
+                output = (out.strip() + "\n" + err.strip()).strip()
+                check(rc == 0, output or f"yt-dlp updater exited with code {rc}", RuntimeError)
+                ver = require(
+                    await self.read_version(staging), "Updated yt-dlp binary failed version verification.", RuntimeError
+                )
+                await to_thread(lambda: (os.chmod(staging, 0o755), os.replace(staging, self._config.ytdlp_bin)))
+                self._fallback = None
+                await self._refresh(self._config.ytdlp_bin)
                 self._settings.update(
-                    ytdlp_channel=target_channel,
-                    ytdlp_version=new_version,
+                    ytdlp_channel=ch,
+                    ytdlp_version=ver,
                     last_update_at=time.time(),
                     last_update_status="ok",
-                    last_update_message=last_line[:300],
+                    last_update_message=(output.splitlines()[-1] if output else f"Updated to {ver}")[:300],
                 )
-                logger.info("yt-dlp update (%s) succeeded: %s (%s)", reason, new_version, target_channel)
             except Exception as exc:
                 logger.exception("yt-dlp update (%s) failed", reason)
                 self._settings.update(
-                    last_update_at=time.time(),
-                    last_update_status="error",
-                    last_update_message=str(exc)[:300],
+                    last_update_at=time.time(), last_update_status="error", last_update_message=str(exc)[:300]
                 )
             finally:
-                await asyncio.to_thread(staging_path.unlink, missing_ok=True)
+                await to_thread(staging.unlink, missing_ok=True)
                 self._updating = False
-                await self._emit_status()
-
+                await self._emit()
         return self.get_status()
 
     def start_scheduler(self) -> None:
@@ -430,26 +279,16 @@ class YtdlpManager:
             self._cron_task = asyncio.create_task(self._cron_loop(), name="ytdlp-cron-updater")
 
     async def stop_scheduler(self) -> None:
-        for task in (t for t in (self._cron_task, self._update_task) if t and not t.done()):
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+        await cancel_tasks(self._cron_task, self._update_task)
 
     async def _cron_loop(self) -> None:
         while True:
             try:
                 now_dt = datetime.now().astimezone()
-                next_dt = croniter(self._effective_cron, now_dt).get_next(datetime)
-                self._next_update_at = next_dt.timestamp()
-                await self._emit_status()
-                delay = max(1.0, (next_dt - now_dt).total_seconds())
-                logger.info(
-                    "Next scheduled yt-dlp update (%s): %s (in %.0fs)",
-                    self._effective_cron,
-                    next_dt.isoformat(),
-                    delay,
-                )
-                await asyncio.sleep(delay)
+                next_dt = croniter(self._cron, now_dt).get_next(datetime)
+                self._next_at = next_dt.timestamp()
+                await self._emit()
+                await asyncio.sleep(max(1.0, (next_dt - now_dt).total_seconds()))
                 await self.update_now(reason="scheduled cron", skip_if_busy=True)
             except asyncio.CancelledError:
                 raise

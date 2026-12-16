@@ -18,7 +18,7 @@ import zipfile
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -487,6 +487,14 @@ def test_security_hardening_ssrf_xss_csrf_sessions_and_limits(
     api.req("post", "/api/settings/update-now", 409)
     api.req("patch", "/api/settings", 409, json={"ytdlp_channel": "nightly"})
     api.app.state.ytdlp_manager._updating = False
+    with monkeypatch.context() as mp:
+        sock = MagicMock()
+        mp.setattr(socket, "create_connection", lambda *a: sock)
+        conn = main_mod._PinnedHTTPS("93.184.216.34", "example.com", 443, 5.0, MagicMock(wrap_socket=lambda s, **k: s))
+        conn.connect()
+        assert conn.sock is sock and not sock.close.called
+        mp.setattr(api.app.state.ytdlp_manager, "update_now", AsyncMock(return_value={}))
+        api.req("post", "/api/settings/update-now")
     live_clip, _ = api.seed("live-clip-fail", url="https://twitch.tv/live", status="cancelled",
                             from_live=True, clip_start=10.0, clip_end=20.0, mkdir=False)
     busy, _ = api.seed("busy-downloaded", status="downloaded", filename="v.mp4", active_transfers=1, mkdir=False)

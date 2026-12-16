@@ -159,7 +159,7 @@ function formatClipInputTime(seconds) {
   const rounded = Math.round(seconds);
   if (Math.abs(seconds - rounded) < 1e-3) return formatDuration(rounded);
   const whole = Math.floor(seconds);
-  return `${formatDuration(whole)}${(seconds - whole).toFixed(2).replace(/^0/, "").replace(/0+$/, "")}`;
+  return `${formatDuration(whole)}${(seconds - whole).toFixed(2).replace(/^0/, "").replace(/\.?0+$/, "")}`;
 }
 function formatHmsHuman(seconds, { longZero = false, dropSecWithHr = false } = {}) {
   if (!Number.isFinite(seconds) || seconds < 0) return "";

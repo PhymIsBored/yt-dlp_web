@@ -15,24 +15,34 @@ import ssl
 import threading
 import time
 import uuid
+from asyncio import to_thread
 from contextlib import asynccontextmanager, closing, suppress
 from pathlib import Path
-from typing import AsyncIterator, Collection
 from urllib.parse import urljoin, urlparse
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.cleanup import CleanupWorker
 from app.config import (
     AppConfig,
     SettingsStore,
     ThumbnailSigner,
+    cancel_tasks,
+    check,
+    format_host_port,
+    hmac_sig,
     load_config,
+    parse_http_url,
     validate_url_target,
+    write_private_file,
 )
-from app.cookies import MAX_COOKIE_FILE_BYTES, MAX_COOKIE_UPLOAD_FILES, UUID_RE, CookieManager
+from app.cookies import (
+    MAX_COOKIE_FILE_BYTES,
+    MAX_COOKIE_UPLOAD_FILES,
+    UUID_RE,
+    CookieManager,
+)
 from app.egress_proxy import ValidatingEgressProxy, has_external_proxy_env
 from app.models import (
     DONE_JOB_STATUSES,
@@ -44,698 +54,511 @@ from app.models import (
     UpdateSettingsRequest,
 )
 from app.probe import ProbeInfoCache, probe_url
-from app.queue_manager import QueueManager
+from app.queue_manager import CleanupWorker, QueueManager
 from app.streaming import stream_file_response, stream_playlist_zip_response
 from app.ytdlp_manager import YtdlpManager
 
-SESSION_COOKIE_NAME = "ytdlp_session"
-SESSION_MAX_AGE = 365 * 24 * 3600
+SESSION_COOKIE_NAME, SESSION_MAX_AGE = "ytdlp_session", 365 * 24 * 3600
 MAX_THUMBNAIL_BYTES = 3 * 1024 * 1024
 MAX_THUMBNAIL_REDIRECTS = 3
 MAX_THUMBNAIL_IPS_PER_HOP = 3
-THUMBNAIL_DEADLINE_SECONDS = 10.0
-ALLOWED_THUMBNAIL_PORTS: frozenset[int] = frozenset({80, 443})
+THUMBNAIL_DEADLINE = 10.0
+ALLOWED_THUMBNAIL_PORTS = frozenset({80, 443})
 ALLOWED_THUMBNAIL_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"})
-MAX_API_BODY_BYTES = 1 * 1024 * 1024  # 1 MB for JSON API requests
-MAX_COOKIE_UPLOAD_BODY_BYTES = 45 * 1024 * 1024  # 20 files * 2 MB + multipart overhead
-STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-STATIC_DIR = Path(__file__).resolve().parent / "static"
-
+MAX_API_BODY_BYTES, MAX_COOKIE_UPLOAD_BODY_BYTES = 1024 * 1024, 45 * 1024 * 1024
+STATIC_DIR, _THUMB_ERR = Path(__file__).resolve().parent / "static", "Unable to fetch thumbnail."
 APP_CSP = (
-    "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self'; "
-    "img-src 'self' data:; "
-    "connect-src 'self'; "
-    "object-src 'none'; "
-    "base-uri 'none'; "
-    "frame-ancestors 'none'; "
-    "form-action 'self'"
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;"
+    " connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
-logger = logging.getLogger(__name__)
 
-
-def _read_existing_secret(secret_file: Path) -> bytes | None:
-    if not secret_file.is_file():
-        return None
+def _read_secret(path: Path) -> bytes | None:
     with suppress(OSError):
-        raw = secret_file.read_bytes().strip()
-        if len(raw) >= 32:
+        if path.is_file() and len(raw := path.read_bytes().strip()) >= 32:
             with suppress(OSError):
-                os.chmod(secret_file, 0o600)
+                os.chmod(path, 0o600)
             return raw
     return None
 
 
-def _load_or_create_session_secret(secret_file: Path) -> bytes:
-    secret_file.parent.mkdir(parents=True, exist_ok=True)
-    if existing := _read_existing_secret(secret_file):
-        return existing
-
-    secret = secrets.token_hex(32).encode("ascii")
-    tmp = secret_file.parent / f".session_secret-{uuid.uuid4().hex}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        try:
-            os.write(fd, secret)
-        finally:
-            os.close(fd)
-        os.chmod(tmp, 0o600)
-        try:
-            # Atomic publish that never overwrites an existing secret created by a concurrent worker
-            os.link(tmp, secret_file)
-            return secret
-        except FileExistsError:
-            if existing := _read_existing_secret(secret_file):
-                return existing
-            # Existing file was corrupt/short: replace atomically
-            os.replace(tmp, secret_file)
-            return secret
-    finally:
-        with suppress(OSError):
-            tmp.unlink(missing_ok=True)
+def _load_secret(path: Path) -> bytes:
+    if ex := _read_secret(path):
+        return ex
+    sec = secrets.token_hex(32).encode("ascii")
+    if write_private_file(path, sec, 0o600, exclusive=True):
+        return sec
+    if ex := _read_secret(path):
+        return ex
+    write_private_file(path, sec, 0o600)
+    return sec
 
 
-def _sign_session_id(session_id: str, secret: bytes) -> str:
-    return f"{session_id}.{hmac.new(secret, session_id.encode('ascii'), hashlib.sha256).hexdigest()[:32]}"
-
-
-def _verify_session_cookie(raw_value: str, secret: bytes) -> str | None:
-    if isinstance(raw_value, str) and "." in raw_value:
-        sid, sig = raw_value.rsplit(".", 1)
-        if UUID_RE.fullmatch(sid) and len(sig) == 32 and hmac.compare_digest(raw_value, _sign_session_id(sid, secret)):
+def _verify_session(raw: str, secret: bytes) -> str | None:
+    if isinstance(raw, str) and "." in raw:
+        sid, sig = raw.rsplit(".", 1)
+        if UUID_RE.fullmatch(sid) and len(sig) == 32 and hmac.compare_digest(sig, hmac_sig(secret, sid)):
             return sid
     return None
 
 
-def _parse_request_host(request: Request) -> tuple[str, int | None] | None:
-    raw_host = (request.headers.get("host") or "").strip()
-    try:
-        if raw_host:
-            req_parsed = urlparse(f"http://{raw_host}")
-            if (
-                req_parsed.username is not None
-                or req_parsed.password is not None
-                or req_parsed.path
-                or req_parsed.query
-                or req_parsed.fragment
-            ):
-                return None
-            req_host = (req_parsed.hostname or "").lower()
-            req_port = req_parsed.port
-        else:
-            req_host = (request.url.hostname or "").lower()
-            req_port = request.url.port
-    except ValueError:
-        return None
-    return (req_host, req_port) if req_host else None
+def _req_host(req: Request) -> tuple[str, int | None] | None:
+    with suppress(ValueError):
+        if raw := (req.headers.get("host") or "").strip():
+            p = urlparse(f"http://{raw}")
+            return (
+                (p.hostname.lower(), p.port)
+                if p.username is None and p.password is None and not (p.path or p.query or p.fragment) and p.hostname
+                else None
+            )
+        if req.url.hostname:
+            return req.url.hostname.lower(), req.url.port
+    return None
 
 
-def _is_same_origin(request: Request) -> bool:
-    sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
-    if sec_fetch and sec_fetch not in {"same-origin", "none"}:
+def _same_origin(req: Request) -> bool:
+    if (sf := (req.headers.get("sec-fetch-site") or "").strip().lower()) and sf not in {"same-origin", "none"}:
         return False
-
-    origin = (request.headers.get("origin") or "").strip()
-    if not origin:
+    if not (origin := (req.headers.get("origin") or "").strip()):
         return True
-    if origin.lower() == "null":
+    if not (info := parse_http_url(origin)):
         return False
-
-    try:
-        parsed_origin = urlparse(origin)
-        origin_port_raw = parsed_origin.port
-    except ValueError:
+    sc, host, port, parsed = info
+    if sc != req.url.scheme.lower() or not (hi := _req_host(req)) or host.lower() != hi[0]:
         return False
-    if (
-        parsed_origin.scheme not in {"http", "https"}
-        or not parsed_origin.hostname
-        or parsed_origin.username is not None
-        or parsed_origin.password is not None
-    ):
-        return False
-
-    # Enforce exact scheme match between Origin and request scheme
-    if parsed_origin.scheme.lower() != request.url.scheme.lower():
-        return False
-
-    host_info = _parse_request_host(request)
-    if host_info is None:
-        return False
-    req_host, req_port = host_info
-
-    if parsed_origin.hostname.lower() != req_host:
-        return False
-
-    origin_default = 443 if parsed_origin.scheme.lower() == "https" else 80
-    origin_port = origin_port_raw if origin_port_raw is not None else origin_default
-    if req_port is not None:
-        return origin_port == req_port
-    return origin_port_raw is None or origin_port == origin_default
+    return port == hi[1] if hi[1] is not None else (parsed.port is None or port == (443 if sc == "https" else 80))
 
 
-def _matches_image_magic(data: bytes, content_type: str) -> bool:
-    """Verify leading magic bytes match the declared raster image Content-Type."""
-    if content_type == "image/jpeg":
-        return data.startswith(b"\xff\xd8\xff")
-    if content_type == "image/png":
-        return data.startswith(b"\x89PNG\r\n\x1a\n")
-    if content_type == "image/gif":
-        return data.startswith((b"GIF87a", b"GIF89a"))
-    if content_type == "image/webp":
-        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
-    if content_type == "image/avif":
-        return len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in {b"avif", b"avis", b"mif1", b"msf1"}
-    return False
+def _magic(d: bytes, ct: str) -> bool:
+    return {
+        "image/jpeg": d.startswith(b"\xff\xd8\xff"),
+        "image/png": d.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/gif": d.startswith((b"GIF87a", b"GIF89a")),
+        "image/webp": len(d) >= 12 and d[:4] == b"RIFF" and d[8:12] == b"WEBP",
+        "image/avif": len(d) >= 12 and d[4:8] == b"ftyp" and d[8:12] in {b"avif", b"avis", b"mif1", b"msf1"},
+    }.get(ct, False)
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection dialing a pre-validated IP while verifying TLS SNI/certificate against the original host."""
-
-    def __init__(
-        self,
-        pinned_ip: str,
-        server_hostname: str,
-        port: int,
-        timeout: float,
-        context: ssl.SSLContext,
-    ) -> None:
-        super().__init__(server_hostname, port=port, timeout=timeout, context=context)
-        self._pinned_ip = pinned_ip
-        self._server_hostname = server_hostname
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    def __init__(self, ip: str, host: str, port: int, timeout: float, ctx: ssl.SSLContext) -> None:
+        super().__init__(host, port, timeout=timeout, context=ctx)
+        self._ip, self._host = ip, host
 
     def connect(self) -> None:
-        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        sock = socket.create_connection((self._ip, self.port), self.timeout)
         try:
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._server_hostname)
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._host)
         except Exception:
-            raw_sock.close()
+            sock.close()
             raise
 
 
-def _fetch_public_image(url: str, *, allowed_ports: Collection[int] | None = None) -> tuple[bytes, str]:
-    current_url = url.strip()
-    ssl_ctx = ssl.create_default_context()
-    deadline = time.monotonic() + THUMBNAIL_DEADLINE_SECONDS
-    ports = ALLOWED_THUMBNAIL_PORTS if allowed_ports is None else allowed_ports
+def _fetch_public_image(url: str) -> tuple[bytes, str]:
+    cur = url.strip()
+    ctx = ssl.create_default_context()
+    dl = time.monotonic() + THUMBNAIL_DEADLINE
 
-    def _remaining(min_sec: float = 0.0) -> float:
-        if (rem := deadline - time.monotonic()) <= min_sec:
-            raise ValueError("Unable to fetch thumbnail.")
-        return rem
+    def _rem(mn: float = 0.0) -> float:
+        check((r := dl - time.monotonic()) > mn, _THUMB_ERR)
+        return r
 
-    for _hop in range(MAX_THUMBNAIL_REDIRECTS + 1):
-        _remaining()
-        ips = validate_url_target(current_url, allow_private=False, allowed_ports=ports)
-        parsed = urlparse(current_url)
-        host = parsed.hostname
-        if not host or not ips:
-            raise ValueError("Unable to fetch thumbnail.")
-
-        is_https = parsed.scheme == "https"
-        default_port = 443 if is_https else 80
-        port = parsed.port if parsed.port is not None else default_port
-        host_header = (f"[{host}]" if ":" in host else host) + (f":{port}" if port != default_port else "")
-        target_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-        headers = {
-            "Host": host_header,
+    for _ in range(MAX_THUMBNAIL_REDIRECTS + 1):
+        _rem()
+        ips, p = validate_url_target(cur, allow_private=False, allowed_ports=ALLOWED_THUMBNAIL_PORTS), urlparse(cur)
+        check(p.hostname and ips, _THUMB_ERR)
+        https, df = p.scheme == "https", 443 if p.scheme == "https" else 80
+        port = df if p.port is None else p.port
+        hdrs = {
+            "Host": format_host_port(p.hostname, port, df),
             "User-Agent": "Mozilla/5.0 (compatible; yt-dlp-web/2.0)",
             "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.1",
             "Connection": "close",
-        }
-
-        conn: http.client.HTTPConnection | None = None
+        }  # type: ignore[arg-type]
+        conn = None
         for ip in ips[:MAX_THUMBNAIL_IPS_PER_HOP]:
-            hop_timeout = min(5.0, _remaining(0.2))
+            t = min(5.0, _rem(0.2))
             try:
                 conn = (
-                    _PinnedHTTPSConnection(ip, host, port, timeout=hop_timeout, context=ssl_ctx)
-                    if is_https
-                    else http.client.HTTPConnection(ip, port=port, timeout=hop_timeout)
-                )
-                conn.request("GET", target_path, headers=headers)
+                    _PinnedHTTPS(ip, p.hostname, port, t, ctx)
+                    if https
+                    else http.client.HTTPConnection(ip, port, timeout=t)
+                )  # type: ignore[arg-type]
+                conn.request("GET", (p.path or "/") + (f"?{p.query}" if p.query else ""), headers=hdrs)
                 resp = conn.getresponse()
                 break
-            except ssl.SSLError:
-                if conn is not None:
-                    conn.close()
-                raise ValueError("Unable to fetch thumbnail.")
-            except (OSError, http.client.HTTPException):
-                if conn is not None:
+            except (ssl.SSLError, OSError, http.client.HTTPException) as exc:
+                if conn:
                     conn.close()
                     conn = None
+                if isinstance(exc, ssl.SSLError):
+                    raise ValueError(_THUMB_ERR) from exc
         else:
-            raise ValueError("Unable to fetch thumbnail.")
-
+            raise ValueError(_THUMB_ERR)
         with closing(conn):
             if resp.status in {301, 302, 303, 307, 308}:
-                loc = resp.getheader("Location")
-                if not loc:
-                    raise ValueError("Unable to fetch thumbnail.")
-                current_url = urljoin(current_url, loc)
+                check(loc := resp.getheader("Location"), _THUMB_ERR)
+                cur = urljoin(cur, loc)
                 continue
-            if resp.status != 200:
-                raise ValueError("Unable to fetch thumbnail.")
-            content_type = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
-            if content_type not in ALLOWED_THUMBNAIL_TYPES:
-                raise ValueError("Unable to fetch thumbnail.")
-
+            ct = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
+            check(resp.status == 200 and ct in ALLOWED_THUMBNAIL_TYPES, _THUMB_ERR)
             body = bytearray()
             while True:
-                rem = _remaining()
-                if conn.sock is not None:
-                    conn.sock.settimeout(max(0.2, rem))
-                chunk = resp.read(65536)
-                if not chunk:
+                r = _rem()
+                if conn.sock:
+                    conn.sock.settimeout(max(0.2, r))
+                if not (chunk := resp.read(65536)):
                     break
                 body.extend(chunk)
-                if len(body) > MAX_THUMBNAIL_BYTES:
-                    raise ValueError("Unable to fetch thumbnail.")
-            payload = bytes(body)
-            if not _matches_image_magic(payload, content_type):
-                raise ValueError("Unable to fetch thumbnail.")
-            return payload, content_type
-
-    raise ValueError("Unable to fetch thumbnail.")
+                check(len(body) <= MAX_THUMBNAIL_BYTES, _THUMB_ERR)
+            check(_magic(payload := bytes(body), ct), _THUMB_ERR)
+            return payload, ct
+    raise ValueError(_THUMB_ERR)
 
 
-class _PayloadTooLargeError(Exception):
+class _TooLarge(Exception):
     pass
 
 
 class _BodySizeLimitMiddleware:
-    """Pure ASGI middleware enforcing hard request body byte limits (both Content-Length and chunked)."""
-
     def __init__(self, app) -> None:
         self._app = app
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
-            await self._app(scope, receive, send)
-            return
+            return await self._app(scope, receive, send)
+        limit = MAX_COOKIE_UPLOAD_BODY_BYTES if scope.get("path") == "/api/cookies/upload" else MAX_API_BODY_BYTES
 
-        path = scope.get("path", "")
-        limit = MAX_COOKIE_UPLOAD_BODY_BYTES if path == "/api/cookies/upload" else MAX_API_BODY_BYTES
+        def err(c: int, m: str):
+            return JSONResponse({"detail": m}, status_code=c)(scope, receive, send)
 
         for k, v in scope.get("headers") or ():
             if k.lower() == b"content-length":
                 try:
                     cl = int(v.decode("ascii"))
                 except (UnicodeDecodeError, ValueError):
-                    await JSONResponse({"detail": "Invalid Content-Length header."}, status_code=400)(scope, receive, send)
-                    return
+                    cl = -1
                 if cl < 0:
-                    await JSONResponse({"detail": "Invalid Content-Length header."}, status_code=400)(scope, receive, send)
-                    return
+                    return await err(400, "Invalid Content-Length header.")
                 if cl > limit:
-                    await JSONResponse({"detail": "Request payload too large."}, status_code=413)(scope, receive, send)
-                    return
-
-        received_bytes = 0
+                    return await err(413, "Request payload too large.")
+        received = 0
         exceeded = False
+        started = False
 
-        async def _limited_receive():
-            nonlocal received_bytes, exceeded
-            message = await receive()
-            if message["type"] == "http.request":
-                received_bytes += len(message.get("body", b""))
-                if received_bytes > limit:
-                    exceeded = True
-                    raise _PayloadTooLargeError()
-            return message
+        async def _recv():
+            nonlocal received, exceeded
+            msg = await receive()
+            if msg["type"] == "http.request" and (received := received + len(msg.get("body", b""))) > limit:
+                exceeded = True
+                raise _TooLarge()
+            return msg
 
-        response_started = False
-
-        async def _tracking_send(message):
-            nonlocal response_started
-            if exceeded:
-                # Suppress downstream body-parser 400/500 responses triggered by _PayloadTooLargeError
-                return
-            if message["type"] == "http.response.start":
-                response_started = True
-            await send(message)
+        async def _send(msg):
+            nonlocal started
+            if not exceeded:
+                started = started or msg["type"] == "http.response.start"
+                await send(msg)
 
         try:
-            await self._app(scope, _limited_receive, _tracking_send)
-        except _PayloadTooLargeError:
-            pass
+            await self._app(scope, _recv, _send)
         except Exception:
             if not exceeded:
                 raise
-        if exceeded and not response_started:
-            await JSONResponse({"detail": "Request payload too large."}, status_code=413)(scope, receive, send)
+        if exceeded and not started:
+            await err(413, "Request payload too large.")
 
 
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or load_config()
     logging.basicConfig(
-        level=getattr(logging, cfg.log_level, logging.INFO),
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        level=getattr(logging, cfg.log_level, logging.INFO), format="%(asctime)s %(levelname)s [%(name)s] %(message)s"
     )
+    store = SettingsStore(cfg.settings_file, cfg.default_channel)
+    cookies = CookieManager(cfg.cookies_dir, cfg.session_cookies_dir)
+    qm = None
 
-    settings_store = SettingsStore(cfg.settings_file, cfg.default_channel)
-    cookie_manager = CookieManager(cfg.cookies_dir, cfg.session_cookies_dir)
-    queue_manager: QueueManager | None = None
+    async def _on_set(d: dict):
+        if qm:
+            qm._emit(None, "settings_updated", d)
 
-    async def _on_settings_change(data: dict) -> None:
-        if queue_manager is not None:
-            await queue_manager.broadcast_settings(data)
-
-    ytdlp_manager = YtdlpManager(cfg, settings_store, on_status_change=_on_settings_change)
-    probe_cache = ProbeInfoCache()
-    probe_semaphore = asyncio.Semaphore(4)
-    thumbnail_semaphore = asyncio.Semaphore(8)
-    thumbnail_executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="thumb-proxy")
-    session_secret = _load_or_create_session_secret(cfg.session_secret_file)
-    thumbnail_secret = hmac.new(session_secret, b"thumbnail-signer-v1", hashlib.sha256).digest()
-    thumbnail_signer = ThumbnailSigner(thumbnail_secret)
-    egress_proxy: ValidatingEgressProxy | None = None
-    if not cfg.allow_private_urls:
-        if has_external_proxy_env():
-            logger.warning(
-                "External HTTP(S)_PROXY detected; built-in SSRF egress proxy disabled so external proxy takes precedence."
-            )
-        else:
-            egress_proxy = ValidatingEgressProxy()
-
-    queue_manager = QueueManager(
-        cfg,
-        ytdlp_manager,
-        cookie_manager,
-        probe_cache=probe_cache,
-        egress_proxy=egress_proxy,
-        thumbnail_signer=thumbnail_signer,
-    )
-    cleanup_worker = CleanupWorker(cfg, queue_manager, cookie_manager)
+    ytdlp = YtdlpManager(cfg, store, _on_set)
+    pcache = ProbeInfoCache()
+    psem = asyncio.Semaphore(4)
+    tsem = asyncio.Semaphore(8)
+    texec, secret = concurrent.futures.ThreadPoolExecutor(8, "thumb-proxy"), _load_secret(cfg.session_secret_file)
+    signer = ThumbnailSigner(hmac.new(secret, b"thumbnail-signer-v1", hashlib.sha256).digest())
+    proxy = None if cfg.allow_private_urls or has_external_proxy_env() else ValidatingEgressProxy()
+    if not cfg.allow_private_urls and proxy is None:
+        logging.getLogger(__name__).warning("External HTTP(S)_PROXY detected; built-in SSRF egress proxy disabled.")
+    qm = QueueManager(cfg, ytdlp, cookies, pcache, proxy, signer)
+    cw = CleanupWorker(cfg, qm, cookies)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         cfg.ensure_directories()
-        await asyncio.to_thread(cleanup_worker.startup_sweep)
-        if egress_proxy is not None:
-            await egress_proxy.start()
-        await ytdlp_manager.initialize()
-        ytdlp_manager.start_scheduler()
-        cleanup_worker.start()
-
-        # Close open SSE streams immediately on SIGTERM/SIGINT so Uvicorn does not stall
-        # waiting for infinite event streams before reaching lifespan shutdown.
-        loop = asyncio.get_running_loop()
-        previous_signal_handlers: dict[int, object] = {}
+        await to_thread(cw.startup_sweep)
+        if proxy:
+            await proxy.start()
+        await ytdlp.initialize()
+        ytdlp.start_scheduler()
+        cw.start()
+        loop, prevs = asyncio.get_running_loop(), {}
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, signal.SIGINT):
-                prev = signal.getsignal(sig)
-                if callable(prev):
-                    def _on_exit_signal(signum, frame, _prev=prev):
+                if callable(p := signal.getsignal(sig)):
+                    def _on_sig(sn, fr, _p=p):
                         with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(queue_manager.close_sse_streams)
-                        _prev(signum, frame)
-
-                    signal.signal(sig, _on_exit_signal)
-                    previous_signal_handlers[sig] = prev
+                            loop.call_soon_threadsafe(qm.close_sse_streams)
+                        _p(sn, fr)
+                    signal.signal(sig, _on_sig)
+                    prevs[sig] = p
         try:
             yield
         finally:
-            for sig, prev in previous_signal_handlers.items():
+            for sig, p in prevs.items():
                 with suppress(Exception):
-                    signal.signal(sig, prev)
-            queue_manager.close_sse_streams()
-            await cleanup_worker.stop()
-            await ytdlp_manager.stop_scheduler()
-            await queue_manager.shutdown()
-            if egress_proxy is not None:
-                await egress_proxy.stop()
-            thumbnail_executor.shutdown(wait=False, cancel_futures=True)
+                    signal.signal(sig, p)
+            qm.close_sse_streams()
+            await cw.stop()
+            await ytdlp.stop_scheduler()
+            await qm.shutdown()
+            if proxy:
+                await proxy.stop()
+            texec.shutdown(wait=False, cancel_futures=True)
 
-    application = FastAPI(title="yt-dlp Web", lifespan=lifespan)
+    app = FastAPI(title="yt-dlp Web", lifespan=lifespan)
+    for k, v in dict(
+        config=cfg,
+        settings_store=store,
+        cookie_manager=cookies,
+        ytdlp_manager=ytdlp,
+        probe_cache=pcache,
+        queue_manager=qm,
+        cleanup_worker=cw,
+        egress_proxy=proxy,
+        thumbnail_signer=signer,
+    ).items():
+        setattr(app.state, k, v)
 
-    # Expose services on app.state for testing and introspection
-    for attr, val in (
-        ("config", cfg),
-        ("settings_store", settings_store),
-        ("cookie_manager", cookie_manager),
-        ("ytdlp_manager", ytdlp_manager),
-        ("probe_cache", probe_cache),
-        ("queue_manager", queue_manager),
-        ("cleanup_worker", cleanup_worker),
-        ("egress_proxy", egress_proxy),
-        ("thumbnail_signer", thumbnail_signer),
-    ):
-        setattr(application.state, attr, val)
-
-    @application.middleware("http")
-    async def session_cookie_middleware(request: Request, call_next):
+    @app.middleware("http")
+    async def session_mw(req: Request, call_next):
         if cfg.allowed_hosts:
-            host_info = _parse_request_host(request)
-            is_local_healthcheck = (
-                request.method == "GET"
-                and request.url.path == "/api/health"
-                and host_info is not None
-                and host_info[0] in {"127.0.0.1", "::1"}
-            )
-            if not is_local_healthcheck and (host_info is None or host_info[0] not in cfg.allowed_hosts):
+            hi = _req_host(req)
+            if not (
+                req.method == "GET" and req.url.path == "/api/health" and hi and hi[0] in {"127.0.0.1", "::1"}
+            ) and (not hi or hi[0] not in cfg.allowed_hosts):
                 return JSONResponse({"detail": "Invalid Host header."}, status_code=400)
-
-        if request.method in STATE_CHANGING_METHODS and not _is_same_origin(request):
+        if req.method in {"POST", "PUT", "PATCH", "DELETE"} and not _same_origin(req):
             return JSONResponse({"detail": "Cross-origin request blocked."}, status_code=403)
-
-        verified_sid = _verify_session_cookie(request.cookies.get(SESSION_COOKIE_NAME, ""), session_secret)
-        is_new = verified_sid is None
-        session_id = str(uuid.uuid4()) if is_new else verified_sid
-        request.state.session_id = session_id
-        request.state.has_valid_session = not is_new
-
-        response = await call_next(request)
-        if request.url.path.startswith("/static/"):
-            response.headers["Cache-Control"] = "no-cache"
-
-        # Defense-in-depth security headers (preserving stricter per-route CSPs such as sandbox)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-        response.headers.setdefault("Content-Security-Policy", APP_CSP)
-
-        if is_new:
-            response.set_cookie(
-                key=SESSION_COOKIE_NAME,
-                value=_sign_session_id(session_id, session_secret),
+        ver = _verify_session(req.cookies.get(SESSION_COOKIE_NAME, ""), secret)
+        sid = ver or str(uuid.uuid4())
+        req.state.session_id, req.state.has_valid_session = sid, ver is not None
+        resp = await call_next(req)
+        if req.url.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-cache"
+        for hk, hv in (
+            ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", "DENY"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Content-Security-Policy", APP_CSP),
+        ):
+            resp.headers.setdefault(hk, hv)
+        if ver is None:
+            resp.set_cookie(
+                SESSION_COOKIE_NAME,
+                f"{sid}.{hmac_sig(secret, sid)}",
                 max_age=SESSION_MAX_AGE,
                 httponly=True,
-                secure=(request.url.scheme == "https"),
+                secure=req.url.scheme == "https",
                 samesite="lax",
                 path="/",
             )
-        return response
+        return resp
 
-    # Register body-size limiter AFTER http middleware so it runs outermost (before parsing/cookies)
-    application.add_middleware(_BodySizeLimitMiddleware)
+    app.add_middleware(_BodySizeLimitMiddleware)
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    def _hc(cond, code: int, msg: str):
+        if not cond:
+            raise HTTPException(code, msg)
 
-    # ── Shared Route Helpers ──────────────────────────────────────────────
-
-    async def _job_action(coro, error_status: int = 409):
+    async def _act(coro, status: int = 409):
         try:
-            result = await coro
+            res = await coro
         except ValueError as exc:
-            raise HTTPException(status_code=error_status, detail=str(exc)) from exc
-        if not result:
-            raise HTTPException(status_code=404, detail="Download not found.")
-        return result.to_dict() if hasattr(result, "to_dict") else result
+            raise HTTPException(status, str(exc)) from exc
+        _hc(res, 404, "Download not found.")
+        return res.to_dict() if hasattr(res, "to_dict") else res
 
-    def _transfer_hooks(jobs, unavailable_msg: str):
-        def _on_start() -> None:
-            for j in jobs:
-                if j.id not in queue_manager._jobs or j.status not in DONE_JOB_STATUSES:
-                    raise FileNotFoundError(unavailable_msg)
+    def _hooks(jobs, msg: str):
+        def _start():
+            if any(j.id not in qm._jobs or j.status not in DONE_JOB_STATUSES for j in jobs):
+                raise FileNotFoundError(msg)
             for j in jobs:
                 j.active_transfers += 1
 
-        async def _on_finish(completed: bool) -> None:
-            # Always decrement ALL active_transfers synchronously before any await so cancellation cannot leak counts
-            to_mark = []
+        async def _fin(done: bool):
             for j in jobs:
                 j.active_transfers = max(0, j.active_transfers - 1)
-                if completed and j.active_transfers == 0:
-                    to_mark.append(j)
-            for j in to_mark:
-                await queue_manager.mark_downloaded(j)
+            for j in [j for j in jobs if done and j.active_transfers == 0]:
+                await qm.mark_downloaded(j)
 
-        return _on_start, _on_finish
+        return _start, _fin
 
-    def _start_ytdlp_update(reason: str, channel=None) -> dict:
-        if not cfg.allow_settings_update:
-            raise HTTPException(
-                status_code=403,
-                detail="Settings updates are disabled by server configuration (ALLOW_SETTINGS_UPDATE=false).",
-            )
-        started, status = ytdlp_manager.start_background_update(channel=channel, reason=reason)
-        if not started:
-            raise HTTPException(status_code=409, detail="A yt-dlp update is already in progress.")
-        return status
-
-    async def _mutate_cookie(request: Request, not_found: str, fn, *args) -> dict:
-        sid: str = request.state.session_id
-        try:
-            ok = await asyncio.to_thread(fn, sid, *args)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if not ok:
-            raise HTTPException(status_code=404, detail=not_found)
-        probe_cache.evict_session(sid)
-        return await asyncio.to_thread(cookie_manager.list_cookies, sid)
-
-    # ── Static & Health Endpoints ─────────────────────────────────────────
-
-    @application.get("/", include_in_schema=False)
-    async def index():
-        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
-
-    @application.get("/favicon.ico", include_in_schema=False)
-    async def favicon():
-        return FileResponse(
-            STATIC_DIR / "favicon.svg",
-            media_type="image/svg+xml",
-            headers={"Cache-Control": "public, max-age=86400"},
+    def _upd(reason: str, ch=None):
+        _hc(
+            cfg.allow_settings_update,
+            403,
+            "Settings updates are disabled by server configuration (ALLOW_SETTINGS_UPDATE=false).",
         )
+        ok, st = ytdlp.start_background_update(channel=ch, reason=reason)
+        _hc(ok, 409, "A yt-dlp update is already in progress.")
+        return st
 
-    @application.get("/api/health")
-    async def health():
-        st = settings_store.get()
-        return {"status": "ok", "ytdlp_version": st.ytdlp_version, "ytdlp_channel": st.ytdlp_channel}
+    async def _mut_ck(req: Request, nf: str, fn, *args):
+        sid = req.state.session_id
+        try:
+            ok = await to_thread(fn, sid, *args)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        _hc(ok, 404, nf)
+        pcache.evict_session(sid)
+        return await to_thread(cookies.list_cookies, sid)
 
-    # ── SSE Stream ────────────────────────────────────────────────────────
+    def _reg(p: str, m: str, fn, schema: bool = True):
+        async def ep():
+            return fn()
+        app.add_api_route(p, ep, methods=[m], include_in_schema=schema)
 
-    @application.get("/api/events")
-    async def events(request: Request):
-        session_id: str = request.state.session_id
-        if queue_manager.shutting_down:
+    fav = {"media_type": "image/svg+xml", "headers": {"Cache-Control": "public, max-age=86400"}}
+    _reg("/", "GET", lambda: FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"}), False)
+    _reg("/favicon.ico", "GET", lambda: FileResponse(STATIC_DIR / "favicon.svg", **fav), False)
+    _reg(
+        "/api/health",
+        "GET",
+        lambda: {"status": "ok", "ytdlp_version": (s := store.get()).ytdlp_version, "ytdlp_channel": s.ytdlp_channel},
+    )
+    _reg("/api/settings", "GET", ytdlp.get_status)
+    _reg("/api/settings/update-now", "POST", lambda: _upd("manual"))
+
+    def _reg_job(p: str, m: str, fn, xf=None):
+        async def ep(req: Request, job_id: str):
+            res = await _act(fn(req.state.session_id, job_id))
+            return xf(job_id) if xf else res
+
+        app.add_api_route(p, ep, methods=[m])
+
+    for p, m, fn, xf in (
+        ("/api/downloads/{job_id}/cancel", "POST", qm.cancel_job, None),
+        ("/api/downloads/{job_id}/stop-save", "POST", qm.stop_and_save_job, None),
+        ("/api/downloads/{job_id}/resume", "POST", qm.resume_job, None),
+        ("/api/downloads/{job_id}", "DELETE", qm.dismiss_job, lambda j: {"deleted": True, "id": j}),
+    ):
+        _reg_job(p, m, fn, xf)
+
+    def _reg_pl(p: str, m: str, fn, k: str):
+        async def ep(req: Request, group_id: str):
+            return {k: await fn(req.state.session_id, group_id)}
+
+        app.add_api_route(p, ep, methods=[m])
+
+    _reg_pl("/api/playlists/{group_id}/cancel", "POST", qm.cancel_playlist_group, "cancelled")
+    _reg_pl("/api/playlists/{group_id}", "DELETE", qm.dismiss_playlist_group, "dismissed")
+
+    @app.get("/api/events")
+    async def events(req: Request):
+        sid = req.state.session_id
+        if qm.shutting_down:
             return Response(status_code=503, headers={"Retry-After": "2"})
         try:
-            sub_queue = queue_manager.subscribe(session_id)
+            sq = qm.subscribe(sid)
         except ValueError as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
+            raise HTTPException(429, str(exc)) from exc
 
-        async def _event_stream() -> AsyncIterator[str]:
+        async def _stream():
             try:
-                if queue_manager.shutting_down:
+                if qm.shutting_down:
                     return
-                snapshot = {
-                    **queue_manager.get_session_snapshot(session_id),
-                    "settings": ytdlp_manager.get_status(),
-                }
-                yield f"event: snapshot\ndata: {json.dumps(snapshot)}\n\n"
-
-                while not queue_manager.shutting_down:
-                    if await request.is_disconnected():
-                        break
+                snap = {**qm.get_session_snapshot(sid), "settings": ytdlp.get_status()}
+                yield f"event: snapshot\ndata: {json.dumps(snap)}\n\n"
+                while not qm.shutting_down and not await req.is_disconnected():
                     try:
-                        msg = await asyncio.wait_for(sub_queue.get(), timeout=15.0)
-                    except asyncio.TimeoutError:
-                        if queue_manager.shutting_down:
+                        if (msg := await asyncio.wait_for(sq.get(), 15.0)) is None:
+                            break
+                        yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'])}\n\n"
+                    except TimeoutError:
+                        if qm.shutting_down:
                             break
                         yield ": ping\n\n"
-                        continue
-                    if msg is None:
-                        break
-                    yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'])}\n\n"
-            except asyncio.CancelledError:
-                raise
             finally:
-                queue_manager.unsubscribe(session_id, sub_queue)
+                qm.unsubscribe(sid, sq)
 
         return StreamingResponse(
-            _event_stream(),
+            _stream(),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache, no-transform",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+            headers={"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
         )
 
-    @application.post("/api/session/cleanup-ephemeral")
-    async def cleanup_ephemeral(request: Request, include_failed: bool = Query(default=False)):
-        removed = await queue_manager.cleanup_ephemeral_for_session(
-            request.state.session_id, include_failed=include_failed
-        )
-        return {"removed": removed}
-
-    # ── Probe & Thumbnail Proxy ───────────────────────────────────────────
-
-    @application.post("/api/probe")
-    async def probe(request: Request, body: ProbeRequest):
-        session_id: str = request.state.session_id
-        probe_task = asyncio.create_task(
+    @app.post("/api/probe")
+    async def probe(req: Request, body: ProbeRequest):
+        pt = asyncio.create_task(
             probe_url(
-                ytdlp=ytdlp_manager,
-                cookie_manager=cookie_manager,
-                tmp_root=cfg.tmp_dir,
-                session_id=session_id,
-                url=body.url,
-                force_single=body.force_single,
-                probe_cache=probe_cache,
-                allow_private_urls=cfg.allow_private_urls,
-                semaphore=probe_semaphore,
-                egress_proxy=egress_proxy,
-                thumbnail_signer=thumbnail_signer,
+                ytdlp,
+                cookies,
+                cfg.tmp_dir,
+                req.state.session_id,
+                body.url,
+                body.force_single,
+                pcache,
+                cfg.allow_private_urls,
+                psem,
+                proxy,
+                signer,
             )
         )
 
-        async def _watch_disconnect() -> None:
-            while not probe_task.done():
-                if await request.is_disconnected():
-                    probe_task.cancel()
-                    return
+        async def _watch():
+            while not pt.done() and not await req.is_disconnected():
                 await asyncio.sleep(0.25)
+            pt.cancel()
 
-        watcher = asyncio.create_task(_watch_disconnect())
+        wt = asyncio.create_task(_watch())
         try:
-            return await probe_task
+            return await pt
         except asyncio.CancelledError:
             return Response(status_code=499)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except asyncio.TimeoutError as exc:
-            raise HTTPException(
-                status_code=504,
-                detail="Probing the URL timed out. You can still start the download directly.",
-            ) from exc
+            raise HTTPException(400, str(exc)) from exc
+        except TimeoutError as exc:
+            raise HTTPException(504, "Probing the URL timed out. You can still start the download directly.") from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(422, str(exc)) from exc
         finally:
-            watcher.cancel()
-            if not probe_task.done():
-                probe_task.cancel()
-            await asyncio.gather(watcher, probe_task, return_exceptions=True)
+            await cancel_tasks(wt, pt)
 
-    @application.get("/api/thumbnail")
+    @app.get("/api/thumbnail")
     async def thumbnail_proxy(
-        request: Request,
+        req: Request,
         url: str = Query(..., min_length=8, max_length=2048),
-        exp: int | None = Query(default=None),
-        sig: str | None = Query(default=None),
+        exp: int | None = None,
+        sig: str | None = None,
     ):
-        session_id: str = request.state.session_id
-        if (
-            not getattr(request.state, "has_valid_session", False)
-            or exp is None
-            or not sig
-            or not thumbnail_signer.verify(session_id, url, exp, sig)
-        ):
-            raise HTTPException(status_code=403, detail="Invalid or expired thumbnail signature.")
-
-        loop = asyncio.get_running_loop()
+        _hc(
+            req.state.has_valid_session
+            and exp is not None
+            and sig
+            and signer.verify(req.state.session_id, url, exp, sig),
+            403,
+            "Invalid or expired thumbnail signature.",
+        )
         try:
-            async with thumbnail_semaphore:
-                data, content_type = await loop.run_in_executor(thumbnail_executor, _fetch_public_image, url)
+            async with tsem:
+                data, ct = await asyncio.get_running_loop().run_in_executor(texec, _fetch_public_image, url)
         except Exception as exc:
-            logger.debug("Thumbnail fetch rejected for %s: %s", url, exc)
-            raise HTTPException(status_code=400, detail="Unable to fetch thumbnail.") from exc
+            raise HTTPException(400, _THUMB_ERR) from exc
         return Response(
-            content=data,
-            media_type=content_type,
+            data,
+            media_type=ct,
             headers={
                 "Cache-Control": "private, max-age=3600",
                 "X-Content-Type-Options": "nosniff",
@@ -743,175 +566,105 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             },
         )
 
-    # ── Queue & Download Endpoints ────────────────────────────────────────
+    @app.get("/api/queue")
+    async def get_queue(req: Request):
+        return qm.get_session_snapshot(req.state.session_id)
 
-    @application.get("/api/queue")
-    async def get_queue(request: Request):
-        return queue_manager.get_session_snapshot(request.state.session_id)
+    @app.post("/api/session/cleanup-ephemeral")
+    async def cleanup_ephemeral(req: Request, include_failed: bool = False):
+        return {"removed": await qm.cleanup_ephemeral_for_session(req.state.session_id, include_failed=include_failed)}
 
-    @application.post("/api/downloads")
-    async def create_download(request: Request, body: CreateDownloadRequest):
-        try:
-            return JSONResponse(await queue_manager.enqueue(request.state.session_id, body), status_code=201)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    @app.post("/api/downloads")
+    async def create_download(req: Request, body: CreateDownloadRequest):
+        return JSONResponse(await _act(qm.enqueue(req.state.session_id, body), 400), status_code=201)
 
-    @application.post("/api/downloads/{job_id}/cancel")
-    async def cancel_download(request: Request, job_id: str):
-        return await _job_action(queue_manager.cancel_job(request.state.session_id, job_id))
+    @app.post("/api/downloads/{job_id}/transcode")
+    async def transcode_dl(req: Request, job_id: str, body: TranscodeRequest):
+        return await _act(qm.request_post_transcode(req.state.session_id, job_id, body.preset))
 
-    @application.post("/api/downloads/{job_id}/stop-save")
-    async def stop_and_save_download(request: Request, job_id: str):
-        return await _job_action(queue_manager.stop_and_save_job(request.state.session_id, job_id))
-
-    @application.post("/api/downloads/{job_id}/resume")
-    async def resume_download(request: Request, job_id: str):
-        return await _job_action(queue_manager.resume_job(request.state.session_id, job_id))
-
-    @application.post("/api/downloads/{job_id}/transcode")
-    async def transcode_download(request: Request, job_id: str, body: TranscodeRequest):
-        return await _job_action(queue_manager.request_post_transcode(request.state.session_id, job_id, body.preset))
-
-    @application.post("/api/downloads/{job_id}/clip")
-    async def clip_download(request: Request, job_id: str, body: ClipJobRequest):
-        clip_dict = await _job_action(queue_manager.create_clip_from_job(request.state.session_id, job_id, body), 400)
-        return JSONResponse(clip_dict, status_code=201)
-
-    @application.delete("/api/downloads/{job_id}")
-    async def dismiss_download(request: Request, job_id: str):
-        await _job_action(queue_manager.dismiss_job(request.state.session_id, job_id))
-        return {"deleted": True, "id": job_id}
-
-    @application.api_route("/api/downloads/{job_id}/file", methods=["GET", "HEAD"])
-    async def download_file(
-        request: Request,
-        job_id: str,
-        variant: str = Query(default="current", pattern="^(current|original)$"),
-    ):
-        job = queue_manager.get_job(request.state.session_id, job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Download not found or expired.")
-        if job.status not in DONE_JOB_STATUSES:
-            raise HTTPException(status_code=409, detail="Download is not ready.")
-
-        target_name = job.original_filename if (variant == "original" and job.original_filename) else job.filename
-        if not target_name:
-            raise HTTPException(status_code=409, detail="Download file is not available.")
-
-        filepath = queue_manager.job_dir(job.id) / target_name
-        if not await asyncio.to_thread(filepath.is_file):
-            raise HTTPException(status_code=410, detail="File has already been removed or expired.")
-
-        on_start, on_finish = _transfer_hooks((job,), "Job is no longer available.")
-        try:
-            return await stream_file_response(
-                request=request,
-                filepath=filepath,
-                download_name=target_name,
-                on_start=on_start,
-                on_finish=on_finish,
-            )
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=410, detail="File has already been removed or expired.") from exc
-
-    # ── Playlist Group Endpoints ──────────────────────────────────────────
-
-    @application.get("/api/playlists/{group_id}/zip")
-    async def download_playlist_zip(request: Request, group_id: str):
-        session_id: str = request.state.session_id
-        group = queue_manager.get_playlist_group(session_id, group_id)
-        if not group:
-            raise HTTPException(status_code=404, detail="Playlist not found.")
-
-        ready_jobs = queue_manager.get_playlist_downloadable_jobs(session_id, group_id)
-
-        def _collect_existing() -> tuple[list[tuple[Path, str]], list]:
-            found_files: list[tuple[Path, str]] = []
-            found_jobs = []
-            for j in ready_jobs:
-                assert j.filename is not None
-                fp = queue_manager.job_dir(j.id) / j.filename
-                if fp.is_file():
-                    found_files.append((fp, j.filename))
-                    found_jobs.append(j)
-            return found_files, found_jobs
-
-        files, included_jobs = await asyncio.to_thread(_collect_existing)
-        if not files:
-            raise HTTPException(status_code=409, detail="No ready files available in this playlist yet.")
-
-        safe_title = "".join(ch if ch.isalnum() or ch in " -_()" else "_" for ch in group.title).strip() or "playlist"
-        on_start, on_finish = _transfer_hooks(included_jobs, "One or more playlist files are no longer available.")
-        return await stream_playlist_zip_response(
-            zip_filename=f"{safe_title[:80]}.zip",
-            files=files,
-            on_start=on_start,
-            on_finish=on_finish,
+    @app.post("/api/downloads/{job_id}/clip")
+    async def clip_dl(req: Request, job_id: str, body: ClipJobRequest):
+        return JSONResponse(
+            await _act(qm.create_clip_from_job(req.state.session_id, job_id, body), 400), status_code=201
         )
 
-    @application.post("/api/playlists/{group_id}/cancel")
-    async def cancel_playlist(request: Request, group_id: str):
-        return {"cancelled": await queue_manager.cancel_playlist_group(request.state.session_id, group_id)}
-
-    @application.delete("/api/playlists/{group_id}")
-    async def dismiss_playlist(request: Request, group_id: str):
-        return {"dismissed": await queue_manager.dismiss_playlist_group(request.state.session_id, group_id)}
-
-    # ── Server Settings & yt-dlp Auto-Updater ─────────────────────────────
-
-    @application.get("/api/settings")
-    async def get_settings():
-        return ytdlp_manager.get_status()
-
-    @application.patch("/api/settings")
+    @app.patch("/api/settings")
     async def update_settings(body: UpdateSettingsRequest):
-        return _start_ytdlp_update(f"channel switch ({body.ytdlp_channel})", channel=body.ytdlp_channel)
+        return _upd(f"channel switch ({body.ytdlp_channel})", body.ytdlp_channel)
 
-    @application.post("/api/settings/update-now")
-    async def trigger_ytdlp_update():
-        return _start_ytdlp_update("manual")
+    @app.get("/api/cookies")
+    async def list_cookies(req: Request):
+        return await to_thread(cookies.list_cookies, req.state.session_id)
 
-    # ── Hybrid Cookies Endpoints ──────────────────────────────────────────
+    @app.patch("/api/cookies/{cookie_id:path}")
+    async def toggle_cookie(req: Request, cookie_id: str, body: CookieToggleRequest):
+        return await _mut_ck(req, "Cookie file not found.", cookies.set_cookie_enabled, cookie_id, body.enabled)
 
-    @application.get("/api/cookies")
-    async def list_cookies(request: Request):
-        return await asyncio.to_thread(cookie_manager.list_cookies, request.state.session_id)
+    @app.delete("/api/cookies/{filename}")
+    async def delete_cookie(req: Request, filename: str):
+        return await _mut_ck(req, "Private cookie file not found.", cookies.delete_private_cookie, filename)
 
-    @application.post("/api/cookies/upload")
-    async def upload_cookies(request: Request, files: list[UploadFile] = File(...)):
-        if len(files) > MAX_COOKIE_UPLOAD_FILES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Too many files uploaded at once (max {MAX_COOKIE_UPLOAD_FILES}).",
-            )
-        session_id: str = request.state.session_id
-        saved = []
-        for upload in files:
-            raw = await upload.read(MAX_COOKIE_FILE_BYTES + 1)
+    @app.api_route("/api/downloads/{job_id}/file", methods=["GET", "HEAD"])
+    async def download_file(
+        req: Request, job_id: str, variant: str = Query(default="current", pattern="^(current|original)$")
+    ):
+        _hc(j := qm.get_job(req.state.session_id, job_id), 404, "Download not found or expired.")
+        _hc(j.status in DONE_JOB_STATUSES, 409, "Download is not ready.")  # type: ignore[union-attr]
+        _hc(
+            name := (j.original_filename if variant == "original" and j.original_filename else j.filename),
+            409,
+            "Download file is not available.",
+        )  # type: ignore[union-attr]
+        fp = qm.job_dir(j.id) / name  # type: ignore[union-attr]
+        _hc(await to_thread(fp.is_file), 410, "File has already been removed or expired.")
+        try:
+            return await stream_file_response(req, fp, name, *_hooks((j,), "Job is no longer available."))
+        except FileNotFoundError as exc:
+            raise HTTPException(410, "File has already been removed or expired.") from exc
+
+    @app.get("/api/playlists/{group_id}/zip")
+    async def download_zip(req: Request, group_id: str):
+        sid = req.state.session_id
+        _hc(grp := qm.get_playlist_group(sid, group_id), 404, "Playlist not found.")
+        ready = qm.get_playlist_downloadable_jobs(sid, group_id)
+        pairs = await to_thread(
+            lambda: [
+                ((qm.job_dir(j.id) / j.filename, j.filename), j)
+                for j in ready
+                if j.filename and (qm.job_dir(j.id) / j.filename).is_file()
+            ]
+        )
+        _hc(pairs, 409, "No ready files available in this playlist yet.")
+        safe = "".join(c if c.isalnum() or c in " -_()" else "_" for c in grp.title).strip() or "playlist"  # type: ignore[union-attr]
+        return await stream_playlist_zip_response(
+            f"{safe[:80]}.zip",
+            [p[0] for p in pairs],
+            *_hooks([p[1] for p in pairs], "One or more playlist files are no longer available."),
+        )
+
+    @app.post("/api/cookies/upload")
+    async def upload_cookies(req: Request, files: list[UploadFile] = File(...)):
+        _hc(
+            len(files) <= MAX_COOKIE_UPLOAD_FILES,
+            400,
+            f"Too many files uploaded at once (max {MAX_COOKIE_UPLOAD_FILES}).",
+        )
+        sid, saved = req.state.session_id, []
+        for up in files:
             try:
-                info = await asyncio.to_thread(
-                    cookie_manager.save_private_cookie,
-                    session_id,
-                    upload.filename or "cookies.txt",
-                    raw,
+                saved.append(
+                    (
+                        await to_thread(
+                            cookies.save_private_cookie,
+                            sid,
+                            up.filename or "cookies.txt",
+                            await up.read(MAX_COOKIE_FILE_BYTES + 1),
+                        )
+                    ).to_dict()
                 )
-                saved.append(info.to_dict())
             except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"{upload.filename or 'file'}: {exc}") from exc
-        probe_cache.evict_session(session_id)
-        listed = await asyncio.to_thread(cookie_manager.list_cookies, session_id)
-        return {"uploaded": saved, "cookies": listed}
+                raise HTTPException(400, f"{up.filename or 'file'}: {exc}") from exc
+        pcache.evict_session(sid)
+        return {"uploaded": saved, "cookies": await to_thread(cookies.list_cookies, sid)}
 
-    @application.patch("/api/cookies/{cookie_id:path}")
-    async def toggle_cookie(request: Request, cookie_id: str, body: CookieToggleRequest):
-        return await _mutate_cookie(
-            request, "Cookie file not found.", cookie_manager.set_cookie_enabled, cookie_id, body.enabled
-        )
-
-    @application.delete("/api/cookies/{filename}")
-    async def delete_cookie(request: Request, filename: str):
-        return await _mutate_cookie(
-            request, "Private cookie file not found.", cookie_manager.delete_private_cookie, filename
-        )
-
-    return application
+    return app
